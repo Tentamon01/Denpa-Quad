@@ -25,3 +25,6 @@ shader_cache/
 
 # developer-only warp menu: not part of the repository or the releases
 runtime/warp.cpp
+
+# gradual decompilation of the games: game code, never committed
+decomp/

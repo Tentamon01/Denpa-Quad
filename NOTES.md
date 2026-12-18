@@ -360,3 +360,13 @@ Stat model (user): stats depend on both body size and antenna, and each antenna 
   Found with `DENPA_SCENE_LOG=1`. Outside the allowed scenes the game keeps its 30 fps loop and nominal frame time 1/30.
 - Battle at 60 fps (tested, 18 Dec): the swirl was fine after the frame-time fix, but enemy attack sequences and their messages ran about 2x too fast (frame-counted
   timers inside the battle scene), so battle stays at 30 fps until those timers are found. Other test helpers: `DENPA_PEEK=<addr>:<words>`.
+
+### Battle at 60 fps: findings (18 Dec)
+- Test: battle allowed at 60 (`DENPA_FPS_SCENE=2dea90`) runs 2.0x too fast (`build\map.py`-style frame matching against the 30 fps run). Skipping each main-loop subsystem on odd frames
+  (`DENPA_SKIP`) changes nothing except the scene manager `0x10258c` (whole battle logic) and `0x10318c` (partly, 1.5x). So the frame-counted timers are inside the battle scene code
+  behind the manager's virtual calls; no small fix exists. Needs the battle scene decompiled (see below). Battle stays at 30 fps.
+
+## Gradual decompilation scaffolding (decomp/ is local only)
+- `runtime/override.h/.cpp`: `DECOMP(<guest address>, Name) { ...; DECOMP_RETURN; }` registers hand-written C++ that runs instead of the translated function. `DENPA_NO_OVERRIDE=1` turns all overrides off (A/B test),
+  `DENPA_OVERRIDE_STATS=1` prints call counts at exit. build.ps1 compiles `decomp\game<N>\*.cpp` when the folder exists. `tools/dis.py <game> <addr> [n] [--callers]` disassembles from `extracted\<game>\code.bin`.
+- The `decomp/` folder is gitignored because it contains game code. First function: `0x20d830` (frame rate test), 1317 calls in a battle run, frames pixel-identical to the translated code.

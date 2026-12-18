@@ -1,0 +1,21 @@
+#include "override.h"
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
+unsigned g_override_count = 0;
+struct OvEntry { uint32_t pc; OverrideFn fn; const char* name; unsigned long long calls; };
+static std::vector<OvEntry>& table() { static std::vector<OvEntry> t; return t; }
+static std::vector<uint8_t>& bits() { static std::vector<uint8_t> b(0x400000 / 4 / 8 + 1); return b; }
+static bool disabled() { static const bool d = getenv("DENPA_NO_OVERRIDE") != nullptr; return d; }
+void override_register(uint32_t pc, OverrideFn fn, const char* name) {
+    table().push_back({pc, fn, name, 0});
+    bits()[(pc - 0x100000) >> 5] |= 1u << (((pc - 0x100000) >> 2) & 7);
+    if (!disabled()) g_override_count = (unsigned)table().size();
+}
+static struct OvReport { ~OvReport() { if (!getenv("DENPA_OVERRIDE_STATS")) return; for (OvEntry& e : table()) printf("override %08x %s: %llu calls\n", e.pc, e.name, e.calls); } } g_ov_report;
+bool override_run(CPU& c) {
+    uint32_t o = c.pc - 0x100000;
+    if (o >= 0x400000 || !(bits()[o >> 5] & (1u << ((o >> 2) & 7)))) return false;
+    for (OvEntry& e : table()) if (e.pc == c.pc) { ++e.calls; e.fn(c); return true; }
+    return false;
+}

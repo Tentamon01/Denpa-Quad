@@ -21,6 +21,7 @@
 #include "pica_gl.h"
 #include "options.h"
 #include "warp.h"
+#include "override.h"
 
 extern const unsigned TEXT_BASE, TEXT_CHUNKS, CHUNK_BYTES;
 extern void (*const CHUNKS[])(CPU&);
@@ -67,6 +68,7 @@ struct Thread {
 static std::vector<Thread*> threads;
 static Thread* cur;
 static int64_t now_ns = 0, next_vblank = 16666667;
+static uint32_t g_fps_extra_vt = 0;   // testing: DENPA_FPS_SCENE=<vtable hex> adds a scene to the 60 fps list
 static uint32_t g_fps_obj = 0, g_scene_vt = 0, g_fps_scene_vt = 0;   // g_fps_scene_vt: the one scene (game 1: dungeon walking) that is verified for 60 fps
 static std::vector<uint32_t> g_skip_pcs; static uint32_t g_watch_addr = 0, g_watch_val = 0; static int g_watch_n = 0;
 static uint32_t g_fps_loop_lr = 0, g_fps_cmp_off = 0; static bool g_fps60 = false;   // per-game: where the game spins for its 30 fps target (set at start-up)
@@ -1564,7 +1566,7 @@ bool svc(CPU& c, uint32_t imm) {
     // counter has moved on once more. The patch ends that spin early so the next frame starts at the very next vblank.
     if (imm == 0x28 && g_fps60 && g_fps_loop_lr && r[14] == g_fps_loop_lr) {
         g_fps_obj = r[4];
-        if (g_scene_vt == g_fps_scene_vt) {                                      // only scenes checked for 60 fps; everything else stays at the game's 30 fps
+        if (g_scene_vt == g_fps_scene_vt || (g_fps_extra_vt && g_scene_vt == g_fps_extra_vt)) {                                      // only scenes checked for 60 fps; everything else stays at the game's 30 fps
             LD32(r[4] + g_fps_cmp_off) ^= 1;
             if (LD32(r[4] + 0x114) == 0x3d088889) LD32(r[4] + 0x114) = 0x3c888889;   // the game's nominal frame time (hero walking) 1/30 s -> 1/60 s
         } else if (LD32(r[4] + 0x114) == 0x3c888889 && LD8(r[4] + 0x11a) == 30) LD32(r[4] + 0x114) = 0x3d088889;   // left such a scene: back to 1/30
@@ -2914,6 +2916,7 @@ int main(int argc, char** argv) {
     cur = main_t;
     DWORD start = GetTickCount();
     hook_init();
+    if (const char* e = getenv("DENPA_FPS_SCENE")) g_fps_extra_vt = strtoul(e, nullptr, 16);
     if (const char* e = getenv("DENPA_VWATCH")) g_watch_addr = strtoul(e, nullptr, 16);
     if (const char* e = getenv("DENPA_SKIP")) for (const char* q = e; *q; ) { g_skip_pcs.push_back(strtoul(q, (char**)&q, 16)); if (*q == ',') ++q; else break; }
     if (getenv("DENPA_SAMPLE")) sampler_start();
@@ -2968,7 +2971,8 @@ int main(int argc, char** argv) {
                 if (c.pc == 0x10258c && getenv("DENPA_SCENE_LOG") && page_committed[c.r[0] >> 12]) { static uint32_t lastv = 0; uint32_t sc = LD32(c.r[0]); uint32_t vt = sc && page_committed[sc >> 12] ? LD32(sc) : 0; if (vt != lastv) { lastv = vt; printf("[scene v%u] manager %08x scene %08x vtable %08x\n", vblanks, c.r[0], sc, vt); } }
                 if (!g_skip_pcs.empty() && (vblanks & 1)) for (uint32_t f : g_skip_pcs) if (c.pc == f) { c.pc = c.r[14]; break; }   // DENPA_SKIP experiment
                 if (g_warp_active) warp_on_dispatch(c);
-                if (c.pc & 1) thumb(c);
+                if (g_override_count && override_run(c)) {}          // hand-written replacement of a translated function (decomp/)
+                else if (c.pc & 1) thumb(c);
                 else {
                     uint32_t ci = (c.pc - TEXT_BASE) / CHUNK_BYTES;
                     if (c.pc < TEXT_BASE || ci >= TEXT_CHUNKS) bad_pc(c);
