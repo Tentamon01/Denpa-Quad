@@ -9,6 +9,9 @@ struct PicaHost {
     const uint32_t* swizzle;              // 128 operand descriptors
     const float (*uniforms)[4];           // 96 float uniforms (x,y,z,w)
     const float (*fixed_attr)[4];         // 12 fixed (default) vertex attributes, set through regs 0x232-0x235
+    const uint32_t* gs_code;              // geometry shader unit: 4096 words, its own descriptors and uniforms
+    const uint32_t* gs_swizzle;
+    const float (*gs_uniforms)[4];
     uint32_t (*phys_to_va)(uint32_t);
     bool (*in_range)(uint32_t, uint32_t);
 };

@@ -20,6 +20,7 @@
 #include "rt.h"
 #include "pica_gl.h"
 #include "options.h"
+#include "warp.h"
 
 extern const unsigned TEXT_BASE, TEXT_CHUNKS, CHUNK_BYTES;
 extern void (*const CHUNKS[])(CPU&);
@@ -253,6 +254,30 @@ static uint32_t pica_shader_code_index = 0;
 static uint32_t pica_swizzle_data[128]{};
 static uint32_t pica_swizzle_index = 0;
 static float pica_uniforms[96][4]{};
+// Geometry shader unit (point sprites of the particle effects): registers 0x280-0x2AD mirror 0x2B0-0x2DD.
+// Unless reg 0x244 bit 0 is set, whatever is uploaded to the vertex shader units goes to this one as well.
+static struct PicaGs {
+    uint32_t code[4096], swizzle[128]; float uniforms[96][4];
+    uint32_t code_index, swizzle_index, uniform_index, uniform_f32, uniform_words[4], uniform_count;
+} pica_gs{};
+static float pica_f24(uint32_t b);
+static void pica_gs_write(uint32_t r, uint32_t v) {          // r = 0x280-0x2AD
+    PicaGs& g = pica_gs;
+    if (r == 0x29B) g.code_index = v & 0xFFF;
+    else if (r >= 0x29C && r <= 0x2A3) g.code[g.code_index++ & 0xFFF] = v;
+    else if (r == 0x2A5) g.swizzle_index = v & 0x7F;
+    else if (r >= 0x2A6 && r <= 0x2AD) g.swizzle[g.swizzle_index++ & 0x7F] = v;
+    else if (r == 0x290) { g.uniform_index = v & 0x7F; g.uniform_count = 0; g.uniform_f32 = v >> 31; }
+    else if (r >= 0x291 && r <= 0x298) {
+        uint32_t* w = g.uniform_words; w[g.uniform_count++] = v;
+        if (g.uniform_count < (g.uniform_f32 ? 4u : 3u)) return;
+        float f[4];
+        if (g.uniform_f32) for (int k = 0; k < 4; ++k) memcpy(&f[3 - k], &w[k], 4);
+        else { f[3] = pica_f24(w[0] >> 8); f[2] = pica_f24(((w[0] & 0xFF) << 16) | (w[1] >> 16)); f[1] = pica_f24(((w[1] & 0xFFFF) << 8) | (w[2] >> 24)); f[0] = pica_f24(w[2] & 0xFFFFFF); }
+        if (g.uniform_index < 96) memcpy(g.uniforms[g.uniform_index], f, 16);
+        g.uniform_index++; g.uniform_count = 0;
+    }
+}
 static float pica_fixed_attr[16][4]{};        // fixed vertex attributes (reg 0x232 index, 0x233-0x235 packed float24 w,z,y,x)
 static uint32_t pica_fixed_index = 0, pica_fixed_words[3], pica_fixed_count = 0;
 static float pica_f24(uint32_t b) {
@@ -293,7 +318,7 @@ static LRESULT CALLBACK display_proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         cam_target_yaw += (x - cam_last_x) * 0.25f; cam_target_pitch = std::clamp(cam_target_pitch + (cam_last_y - y) * 0.25f, -60.0f, 80.0f);
         cam_last_x = x; cam_last_y = y; return 0;
     }
-    if (m == WM_INITMENUPOPUP) denpa_import_menu_opening();
+    if (m == WM_INITMENUPOPUP) { denpa_import_menu_opening(); warp_menu_opening((HMENU)wp); }
     if (m == WM_COMMAND && options_on_command(w, wp)) return 0;
     if ((m == WM_KEYDOWN || m == WM_SYSKEYDOWN) && !(lp & (1 << 30)) && options_on_key(w, m, wp)) return 0;
     if (m == WM_CLOSE) { host_running = false; DestroyWindow(w); display_hwnd = nullptr; return 0; }
@@ -718,7 +743,8 @@ static void pica_draw_software() {
 }
 static PicaHost pica_host() {
     PicaHost h; h.mem = M; h.regs = pica_regs; h.code = pica_shader_code; h.swizzle = pica_swizzle_data;
-    h.uniforms = pica_uniforms; h.fixed_attr = pica_fixed_attr; h.phys_to_va = pica_phys_to_va; h.in_range = gx_range; return h;
+    h.uniforms = pica_uniforms; h.fixed_attr = pica_fixed_attr; h.phys_to_va = pica_phys_to_va; h.in_range = gx_range;
+    h.gs_code = pica_gs.code; h.gs_swizzle = pica_gs.swizzle; h.gs_uniforms = pica_gs.uniforms; return h;
 }
 static void gx_process_queue_inner();
 static void gx_process_queue() { ProfScope ps(6); gx_process_queue_inner(); }
@@ -772,9 +798,15 @@ static void gx_process_queue_inner() {
                             for (unsigned byte = 0; byte < 4; ++byte) if (mask & (1u << byte))
                                 merged = (merged & ~(0xFFu << (byte * 8))) | (v & (0xFFu << (byte * 8)));
                             pica_regs[r] = merged; writes++;
-                            if (r == 0x2CB) pica_shader_code_index = merged & 0x1FF;
+                            if (r >= 0x280 && r <= 0x2AD) pica_gs_write(r, merged);
+                            else if (r >= 0x2B0 && r <= 0x2DD && r != 0x2B9 && r != 0x2BA && r != 0x2BB && r != 0x2BC && r != 0x2BD && !(pica_regs[0x244] & 1)) {
+                                if (r <= 0x2B4) pica_regs[r - 0x30] = merged;
+                                pica_gs_write(r - 0x30, merged);
+                            }
+                            if (r == 0x2CB) pica_shader_code_index = merged & 0xFFF;
                             else if (r >= 0x2CC && r <= 0x2D3) {
-                                pica_shader_code[pica_shader_code_index++ & 0x1FF] = merged;
+                                if (pica_shader_code_index < 512) pica_shader_code[pica_shader_code_index] = merged;
+                                pica_shader_code_index = (pica_shader_code_index + 1) & 0xFFF;
                             }
                             if (r == 0x2D5) pica_swizzle_index = merged & 0x7F;
                             else if (r >= 0x2D6 && r <= 0x2DD)
@@ -961,7 +993,7 @@ static void gx_process_queue_inner() {
 static std::string save_root = "saves/default";
 static std::map<uint32_t, std::string> archives;
 static uint32_t console_region = 1, console_language = 1, console_country = 49;   // USA/English by default; set from the product code
-static std::string game_dir;                        // extracted/<n>, holds exefs_icon, exefs_banner ...
+std::string game_dir;                        // extracted/<n>, holds exefs_icon, exefs_banner ...
 static std::set<uint32_t> selfncch_archives;        // archive handles opened with id 3 (the game's own ExeFS/RomFS)
 static uint32_t next_archive = 1;
 static std::map<uint32_t, FILE*> host_files;
@@ -1921,6 +1953,7 @@ static void vblank() {
     vblanks++;
     clock_tick();
     denpa_import_tick(vblanks);
+    warp_tick(vblanks);
     { static bool uvlog = getenv("DENPA_UVLOG") != nullptr; if (uvlog) printf("VB %u\n", vblanks); }
     if (const char* pf = getenv("DENPA_PROFILE_FROM")) if (vblanks == (unsigned)atoi(pf)) { memset(prof_ticks, 0, sizeof prof_ticks); memset(prof_calls, 0, sizeof prof_calls); prof_chunks.clear(); pica_gl_prof_reset(); }
     cam_tick();
@@ -2387,7 +2420,8 @@ static bool state_save(int slot) {
         w.pod(d.has_cur); put_buf(w, d.cur); w.pod(d.pos); w.pod(d.cur_id); w.pod(d.last_id); w.pod(d.buffer_update);
         // the decoded samples are rebuilt from guest memory: store where playback was
     }
-    w.pod(0x444E45u);   // end marker
+    w.pod(0x444E45u);   // end marker of version 1; optional blocks follow
+    w.pod(pica_gs);
 
     // compress and write
     COMPRESSOR_HANDLE ch = nullptr;
@@ -2503,6 +2537,7 @@ static bool state_load(int slot) {
         }
     }
     if (r.get<uint32_t>() != 0x444E45u || r.bad) { printf("state %d: damaged (read past its end)\n", slot); }
+    if (r.p < r.end) r.pod(pica_gs); else pica_gs = {};       // added later: older states end here (the game uploads its shaders again)
     if (pica_gl_ready()) pica_gl_reset();
     svc_serial++;
     printf("loaded state %d (vblank %u)\n", slot, vblanks); fflush(stdout);
@@ -2730,7 +2765,7 @@ int main(int argc, char** argv) {
         if (reg == 'J') { console_region = 0; console_language = 0; console_country = 1; }
         else if (reg == 'P') { console_region = 2; console_language = 1; console_country = 110; }
         printf("product %s, console region %u language %u\n", product, console_region, console_language);
-        denpa_import_init(state_game, product);
+        denpa_import_init(state_game, product); warp_init(product);
     }
     uint64_t romfs_off = (uint64_t)read_u32(h + 0x1B0) * 0x200;
     uint64_t romfs_section_size = (uint64_t)read_u32(h + 0x1B4) * 0x200;
@@ -2842,6 +2877,7 @@ int main(int argc, char** argv) {
                 LARGE_INTEGER pt0; if (prof_on) QueryPerformanceCounter(&pt0);
                 uint32_t entry_pc = c.pc;
                 if (hook_pc) hook_check(c);
+                if (g_warp_active) warp_on_dispatch(c);
                 if (c.pc & 1) thumb(c);
                 else {
                     uint32_t ci = (c.pc - TEXT_BASE) / CHUNK_BYTES;

@@ -278,6 +278,29 @@ Stats (HP, attack, ...) are derived by the game; party current HP/AP are fields 
 
 ## Areas of game 1 (for a warp menu)
 - The game is menu driven: the **Island Map** (bottom screen) picks Antenna Tower (catching), Spirit Shrine (retrieve lost Denpa Men), Digitoll Cave (the dungeon: floors "B<n>F", random maps, battles) and the Denpa Men House. D-pad moves the selection, A enters. Each already reachable by scripted input (verified from the house state).
-- Digitoll Cave: START asks "save and suspend?" and writes the dungeon state into `savedata.bin` (changed bytes cluster at file offsets 0x13cb9..0x16e7f); resuming restores it. The current-floor value is not identified yet (needs one state on B1F and one on B2F to diff).
+- Digitoll Cave: START asks "save and suspend?" and writes the dungeon state into `savedata.bin` (changed bytes cluster at file offsets 0x13cb9..0x16e7f); resuming restores it. The current floor is FlagData field 0x2f (see "Area warp").
 - `FloorThread` (string at code offset 0x86d9c) is the dungeon's thread.
 - Save states used to store absolute save paths (`saves/<n>/...`): loading one with `DENPA_SAVE_ROOT` set wrote to the player's real save. `remap_save_path()` now redirects them to the current save root.
+
+## Stat data points (game 1, for the designer's stat display)
+All at level 2, read from the party screen. Bill (Revive antenna, Water +2 / Earth -2): Max HP 28, Max AP 18, Attack 8, Defense 9, Speed 6, Evade 6. Same Bill with a Life Charm equipped: Max HP 48 (+20), others unchanged (equipment adds flat amounts). Monroe (no antenna) HP 27 / AP 0; Junior (no antenna) HP 30 / AP 0; Chandler (Antenna Root) HP 25 / AP 14. Stats are computed from the genome (colour, antenna, body) and level, not stored.
+Rule from the user: a Denpa Man with no antenna has no AP (cannot cast skills) and has higher stats in general; having an antenna trades some stats for AP and a skill.
+Stat cards (level 2; HP/AP/Atk/Def/Spd/Eva): Bill 28/18/8/9/6/6 (48 HP with a Life Charm), Revive, Water +2 Earth -2; Monroe 27/0/10/14/5/6, no antenna, Dark +2; Junior 30/0/12/15/5/3, no antenna, no element; Chandler 25/14/10/8/6/3, Antenna Root, Ice +2 Fire -2.
+Body size (user): smaller body = lower HP/Attack/Defense, higher Evade. Evade is 6 for the smallest body and 0 for the biggest, and is the only stat that does not grow with level, so it comes from the body size alone (Bill, Monroe = 6; Junior, Chandler = 3). Bigger body = higher HP/Attack/Defense. The game has 5 body models (`hum_body_01..05`), which is probably the size.
+Raw genome stat seeds of the four (from `build\genome.py`, field stats_1 / stats_2): Bill 7 / 9, Monroe 22 / 5, Junior 27 / 4, Chandler 29 / 4. These (and the body/size field) are what the game turns into the cards above; the formula is still to be read from the game code (the QR editor fields are raw dice values, not the final traits).
+Stat model (user): stats depend on both body size and antenna, and each antenna changes the stats differently. Example: a small body with a Heal (all) antenna has very low HP/Atk/Def but high AP and high Evade; no antenna = no AP and higher stats.
+
+## Area warp (game 1), `runtime/warp.cpp`
+- FlagData fields: 0x2d dungeon index, 0x2f map id (32-bit hash, 0 = outside), 0x30 entrance index, 0x31 resume flag, 0x33 8 flags cleared on a map change, 0x34/0x35 party positions/angles, 0x3f progress per dungeon (index - 1; 0 = never entered, 1 = entered, 3 = cleared), 0x55 word 1+ = "event seen" bits (getter `0x1dc524`, setter `0x1e62f8`).
+- Game routines: `0x1ca528(area, dungeon, map, entrance, [sp] flag)` enters a dungeon map, `0x292730(area, map, entrance)` changes map (0 = outside); `area` = `[0x2ef478] + 0x3fc`. Then `0x1df878(n)` stores the next scene at `0x2ef654` (3 = dungeon, 5 = Island Map); scenes take it with `0x1dc564` (-1 = none).
+- The dungeon scene only polls `0x1dc564` while an event runs, so when the player just walks the warp steps in at the `0x1d8834` call (return address `0x278834`) and continues at `0x2787fc`, the scene's own "take the next scene" step. Battles are another scene: the warp waits until they end.
+- A dungeon whose progress is 0 plays its intro on whatever floor is loaded and puts the hero at (0,0,-300), outside the walls on many floors. The warp sets progress to 1 first.
+- Dungeon table: `[[0x2ec8d0] + 0x330]` = {count, 24, ?, ?, rows}; row +4 = entry hash in RomFS `A90C8038`, +16 = name text id. Rows 12+ are a duplicate and developer samples. Floor file: "261", floor count, records starting {map id, csvMap key, ...}, +24 s16 floor number, +45 = 0xFB; exits are 20 bytes {exit hash, destination map, destination exit hash, 4 bytes, s16 x, s16 y}.
+- Main text table in memory: "GMSG", +12 count, +0x18 offsets, +0x1c strings (UTF-16).
+- Testing: `DENPA_WARP=<vblank>:<dungeon>:<map hex>[,...]`, `DENPA_WARP_LIST=<vblank>` prints every area.
+
+## Geometry shader (particle effects)
+- Particle draws send one vertex per particle and have reg 0x229 = 2 (geometry shader on). Drawn without it, the particle centres were joined into huge triangles (hard-edged "light beams").
+- The geometry shader unit has its own code (4096 words), operand descriptors and uniforms: regs 0x280-0x2AD, same layout as 0x2B0-0x2DD. While reg 0x244 bit 0 is 0, vertex shader uploads go to it too.
+- Point mode (reg 0x252 & 3 = 0): the vertex shader outputs (mask 0x2BD, count 0x24A + 1) fill the inputs (count 0x289 + 1, mapped by 0x28B/0x28C); SETEMIT/EMIT build triangles; outputs are packed with mask 0x28D and use the usual 0x50.. semantics. Other modes print a note and are skipped.
+- Save states: the unit is stored after the end marker, so older states still load.

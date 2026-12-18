@@ -1,5 +1,6 @@
 // Per-game options (controls, audio, hotkeys) and the game window's menu. Hand-written; no game data.
 #include "options.h"
+#include "warp.h"
 #include <commctrl.h>
 #include <cstdio>
 #include <vector>
@@ -81,6 +82,7 @@ void options_attach_menu(HWND w) {
     AppendMenuW(menu_bar, MF_POPUP, (UINT_PTR)opt, L"&Options");
     cheats_attach_menu(menu_bar);
     denpa_import_attach_menu(menu_bar);
+    warp_attach_menu(menu_bar);
     SetMenu(w, menu_bar);
     refresh_menu();
 }
@@ -233,6 +235,7 @@ bool options_on_command(HWND w, WPARAM wp) {
     if (id == ID_EXIT) { PostMessageW(w, WM_CLOSE, 0, 0); return true; }
     if (cheats_on_command(w, wp)) return true;
     if (denpa_import_on_command(w, wp)) return true;
+    if (warp_on_command(wp)) return true;
     return false;
 }
 bool options_on_key(HWND, UINT, WPARAM wp) {

@@ -78,6 +78,9 @@ struct Vm {
     int32_t a0 = 0, a1 = 0, aL = 0;
     bool cx = false, cy = false;
     bool ended = false, broke = false;
+    uint32_t code_size = 512;
+    // geometry shader: vertices kept by EMIT, finished triangles are appended to emitted
+    unsigned em_vertex = 0; bool em_prim = false, em_winding = false; VSOut em_buf[4]; std::vector<VSOut>* emitted = nullptr;
     uint32_t bool_u; uint32_t int_u[4];
 
     static float mulz(float a, float b) { return (a == 0.0f || b == 0.0f) ? 0.0f : a * b; }
@@ -100,7 +103,7 @@ struct Vm {
     }
     void run_range(uint32_t pc, uint32_t count, int depth) {
         uint32_t end = pc + count;
-        while (pc < end && !ended && !broke && pc < 512) {
+        while (pc < end && !ended && !broke && pc < code_size) {
             uint32_t ins = h->code[pc]; unsigned op = ins >> 26; cur_pc = pc; ++ninstr;
             if (trace && (op < 0x30 && (op >= 0x21 && op <= 0x2D))) printf("      pc %03x flow op %02x ins %08x a0 %d aL %d cmp %d%d\n", pc, op, ins, a0, aL, cx, cy);
             if (op >= 0x38) { mad(ins); pc++; continue; }
@@ -131,7 +134,13 @@ struct Vm {
                 }
                 aL = saved; pc = dest_off + 1; break;
             }
-            case 0x2A: case 0x2B: pc++; break;                                                 // EMIT / SETEMIT (no geometry shader)
+            case 0x2B: em_vertex = (ins >> 24) & 3; em_prim = (ins >> 23) & 1; em_winding = (ins >> 22) & 1; pc++; break;   // SETEMIT
+            case 0x2A:                                                                         // EMIT
+                if (emitted) {
+                    memcpy(&em_buf[em_vertex], out, sizeof out);
+                    if (em_prim) for (int k = 0; k < 3; ++k) emitted->push_back(em_buf[em_winding ? 2 - k : k]);
+                }
+                pc++; break;
             case 0x2C: if (cond(ins)) { pc = dest_off; } else pc++; break;                     // JMPC
             case 0x2D: if (((bool_u >> ((ins >> 22) & 15)) & 1) == !(num & 1)) pc = dest_off; else pc++; break; // JMPU
             default: basic(ins); pc++; break;
@@ -669,6 +678,23 @@ void pica_gl_draw(const PicaHost& host, uint32_t trigger) {
     float depth_scale = f24(R[0x4D]), depth_off = f24(R[0x4E]);
     std::map<uint32_t, std::array<float, 16>> cache;
     std::vector<float> out_vertices; out_vertices.reserve(count * 16);
+    auto finish = [&](const float (*out)[4]) -> std::array<float, 16> {       // shader output registers -> GL vertex
+        std::array<float, 16> o{};   // pos(4) color(4) tc01(4) tc2w(4)
+        float pos[4] = {0, 0, 0, 1}, col[4] = {1, 1, 1, 1}, tc[3][2] = {{0, 0}, {0, 0}, {0, 0}}, tcw = 1;
+        for (unsigned r = 0; r < total_out && r < 7; ++r) for (int c = 0; c < 4; ++c) {
+            float v = out[r][c]; int s = sem[r][c];
+            if (s <= 3) pos[s] = v; else if (s >= 8 && s <= 11) col[s - 8] = v;
+            else if (s == 12) tc[0][0] = v; else if (s == 13) tc[0][1] = v; else if (s == 14) tc[1][0] = v; else if (s == 15) tc[1][1] = v;
+            else if (s == 16) tcw = v; else if (s == 22) tc[2][0] = v; else if (s == 23) tc[2][1] = v;
+        }
+        float w = pos[3];
+        float ndcz = w != 0 ? pos[2] / w : 0;
+        float d01 = std::max(0.0f, std::min(1.0f, ndcz * depth_scale + depth_off));
+        o[0] = pos[0]; o[1] = pos[1]; o[2] = (d01 * 2.0f - 1.0f) * w; o[3] = w;
+        for (int c = 0; c < 4; ++c) o[4 + c] = std::max(0.0f, std::min(1.0f, col[c]));
+        o[8] = tc[0][0]; o[9] = tc[0][1]; o[10] = tc[1][0]; o[11] = tc[1][1]; o[12] = tc[2][0]; o[13] = tc[2][1]; o[14] = tcw;
+        return o;
+    };
     auto shade_core = [&](Vm& vm, uint32_t index, size_t ncache) -> std::array<float, 16> {
         memset(&vm.in, 0, sizeof vm.in); memset(&vm.tmp, 0, sizeof vm.tmp); memset(&vm.out, 0, sizeof vm.out);
         vm.ended = vm.broke = false; vm.a0 = vm.a1 = vm.aL = 0; vm.cx = vm.cy = false;
@@ -709,31 +735,47 @@ void pica_gl_draw(const PicaHost& host, uint32_t trigger) {
             printf("    v%u in0 %.2f %.2f %.2f %.2f -> out0 %.3f %.3f %.3f %.3f\n", index, in0[0], in0[1], in0[2], in0[3], vm.out[0][0], vm.out[0][1], vm.out[0][2], vm.out[0][3]);
             for (int u = 0; u < 8; ++u) printf("    c%d %.5f %.5f %.5f %.5f\n", u, host.uniforms[u][0], host.uniforms[u][1], host.uniforms[u][2], host.uniforms[u][3]);
         }
-        std::array<float, 16> o{};   // pos(4) color(4) tc01(4) tc2w(4)
-        float pos[4] = {0, 0, 0, 1}, col[4] = {1, 1, 1, 1}, tc[3][2] = {{0, 0}, {0, 0}, {0, 0}}, tcw = 1;
-        for (unsigned r = 0; r < total_out && r < 7; ++r) for (int c = 0; c < 4; ++c) {
-            float v = vm.out[r][c]; int s = sem[r][c];
-            if (s <= 3) pos[s] = v; else if (s >= 8 && s <= 11) col[s - 8] = v;
-            else if (s == 12) tc[0][0] = v; else if (s == 13) tc[0][1] = v; else if (s == 14) tc[1][0] = v; else if (s == 15) tc[1][1] = v;
-            else if (s == 16) tcw = v; else if (s == 22) tc[2][0] = v; else if (s == 23) tc[2][1] = v;
-        }
-        float w = pos[3];
-        float ndcz = w != 0 ? pos[2] / w : 0;
-        float d01 = std::max(0.0f, std::min(1.0f, ndcz * depth_scale + depth_off));
-        o[0] = pos[0]; o[1] = pos[1]; o[2] = (d01 * 2.0f - 1.0f) * w; o[3] = w;
-        for (int c = 0; c < 4; ++c) o[4 + c] = std::max(0.0f, std::min(1.0f, col[c]));
-        o[8] = tc[0][0]; o[9] = tc[0][1]; o[10] = tc[1][0]; o[11] = tc[1][1]; o[12] = tc[2][0]; o[13] = tc[2][1]; o[14] = tcw;
-        return o;
+        return finish(vm.out);
     };
     auto shade = [&](uint32_t index) -> const std::array<float, 16>& {            // serial, memoized
         auto it = cache.find(index); if (it != cache.end()) return it->second;
         std::array<float, 16> o = shade_core(vm, index, cache.size()); g_vm_instructions += vm.ninstr; vm.ninstr = 0;
         return cache[index] = o;
     };
+    // Geometry shader (reg 0x229 = 2): every vertex runs the vertex shader, whose outputs feed the geometry shader,
+    // which emits finished triangles. Only "point" mode is implemented (a fixed number of inputs per run).
+    const bool use_gs = (R[0x229] & 3) == 2;
+    if (use_gs) {
+        static bool noted = false;
+        if (R[0x252] & 3) { if (!noted) { noted = true; printf("note: geometry shader mode %u not handled\n", R[0x252] & 3); } return; }
+        const uint32_t entry = R[0x28A] & 0xFFFF;
+        if (entry >= 4096 || !host.gs_code[entry]) return;       // shader not uploaded yet (older save state)
+        PicaHost gh = host; gh.code = host.gs_code; gh.swizzle = host.gs_swizzle; gh.uniforms = host.gs_uniforms;
+        Vm gs; gs.h = &gh; gs.code_size = 4096; gs.bool_u = R[0x280] & 0xFFFF; for (int i = 0; i < 4; ++i) gs.int_u[i] = R[0x281 + i];
+        memset(gs.tmp, 0, sizeof gs.tmp); memset(gs.em_buf, 0, sizeof gs.em_buf);
+        std::vector<VSOut> tris; gs.emitted = &tris;
+        const unsigned want = (R[0x289] & 15) + 1, vs_out = (R[0x24A] & 15) + 1; unsigned have = 0; float in[16][4];
+        for (uint32_t idx : indices) {
+            shade_core(vm, idx, 1); g_vm_instructions += vm.ninstr; vm.ninstr = 0;
+            for (unsigned r = 0, n = 0; r < 16 && n < vs_out && have < want; ++r) if ((R[0x2BD] >> r) & 1) { memcpy(in[have++], vm.out[r], 16); ++n; }
+            if (have < want) continue;
+            have = 0; memset(gs.in, 0, sizeof gs.in); memset(gs.out, 0, sizeof gs.out);
+            for (unsigned a = 0; a < want; ++a) memcpy(gs.in[((a < 8 ? R[0x28B] >> (a * 4) : R[0x28C] >> ((a - 8) * 4)) & 15)], in[a], 16);
+            gs.ended = gs.broke = false; gs.a0 = gs.a1 = gs.aL = 0; gs.cx = gs.cy = false;
+            gs.run_range(entry, 4096, 0);
+            g_vm_instructions += gs.ninstr; gs.ninstr = 0;
+        }
+        for (const VSOut& t : tris) {
+            float packed[16][4] = {}; for (unsigned r = 0, n = 0; r < 16; ++r) if ((R[0x28D] >> r) & 1) memcpy(packed[n++], t.v[r], 16);
+            const auto o = finish(packed); out_vertices.insert(out_vertices.end(), o.begin(), o.end());
+        }
+        if (g_trace) printf("    geometry shader: %u points -> %zu triangles (inputs %u, vs outputs %u mask %x, gs mask %x, entry %03x)\n", count, tris.size() / 3, want, vs_out, R[0x2BD], R[0x28D], entry);
+    }
     // primitive assembly
     unsigned prim = (R[0x25E] >> 8) & 3;
     std::vector<uint32_t> tri;
-    if (prim == 1) { for (uint32_t i = 0; i + 2 < count; ++i) { if (i & 1) { tri.push_back(indices[i + 1]); tri.push_back(indices[i]); } else { tri.push_back(indices[i]); tri.push_back(indices[i + 1]); } tri.push_back(indices[i + 2]); } }
+    if (use_gs) {}
+    else if (prim == 1) { for (uint32_t i = 0; i + 2 < count; ++i) { if (i & 1) { tri.push_back(indices[i + 1]); tri.push_back(indices[i]); } else { tri.push_back(indices[i]); tri.push_back(indices[i + 1]); } tri.push_back(indices[i + 2]); } }
     else if (prim == 2) { for (uint32_t i = 1; i + 1 < count; ++i) { tri.push_back(indices[0]); tri.push_back(indices[i]); tri.push_back(indices[i + 1]); } }
     else { for (uint32_t i = 0; i + 2 < count; i += 3) { tri.push_back(indices[i]); tri.push_back(indices[i + 1]); tri.push_back(indices[i + 2]); } }
     if (!g_trace && tri.size() >= 128) {                                           // data-parallel vertex shading
