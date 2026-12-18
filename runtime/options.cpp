@@ -14,7 +14,8 @@ static const int PAD_DEFAULT[PAD_COUNT] = {'Z', 'X', VK_SHIFT, VK_RETURN, VK_RIG
 static const wchar_t* const HK_NAMES[HK_COUNT] = {L"Fast forward (hold)", L"Save state", L"Load state", L"Next state slot"};
 static const int HK_DEFAULT[HK_COUNT] = {VK_TAB, VK_F5, VK_F8, VK_F6};
 
-enum { ID_SAVE = 100, ID_LOAD, ID_SLOT1, ID_SLOT5 = ID_SLOT1 + 4, ID_FF_TOGGLE, ID_CONTROLS, ID_AUDIO, ID_EXIT };
+enum { ID_SAVE = 100, ID_LOAD, ID_SLOT1, ID_SLOT5 = ID_SLOT1 + 4, ID_FF_TOGGLE, ID_CONTROLS, ID_AUDIO, ID_EXIT,
+       ID_RES1 = 300, ID_RES5 = ID_RES1 + 4, ID_TF0 = 310, ID_TF2 = ID_TF0 + 2, ID_FPS0 = 320, ID_FPS1 };
 
 std::wstring options_key_name(int vk) {
     if (!vk) return L"(none)";
@@ -38,6 +39,9 @@ void options_load(const std::string& game) {
     g_opt.vol_master = GetPrivateProfileIntW(L"Audio", L"Master", 100, f);
     g_opt.vol_music = GetPrivateProfileIntW(L"Audio", L"Music", 100, f);
     g_opt.vol_sfx = GetPrivateProfileIntW(L"Audio", L"Effects", 100, f);
+    g_opt.res_scale = std::max(1, std::min(5, (int)GetPrivateProfileIntW(L"Graphics", L"Resolution", 1, f)));
+    g_opt.tex_filter = std::max(0, std::min(2, (int)GetPrivateProfileIntW(L"Graphics", L"TextureFiltering", 0, f)));
+    g_opt.fps60 = GetPrivateProfileIntW(L"Graphics", L"Fps60", 0, f) ? 1 : 0;
     g_opt.state_slot = std::max(1, std::min(5, (int)GetPrivateProfileIntW(L"States", L"Slot", 1, f)));
     g_opt.fast_forward_speed = GetPrivateProfileIntW(L"Hotkeys", L"FastForwardSpeed", 0, f) / 100.0f;
 }
@@ -51,11 +55,18 @@ void options_save() {
     put(L"Hotkeys", L"FastForwardSpeed", (int)(g_opt.fast_forward_speed * 100));
     put(L"Audio", L"Master", g_opt.vol_master); put(L"Audio", L"Music", g_opt.vol_music); put(L"Audio", L"Effects", g_opt.vol_sfx);
     put(L"States", L"Slot", g_opt.state_slot);
+    put(L"Graphics", L"Resolution", g_opt.res_scale); put(L"Graphics", L"TextureFiltering", g_opt.tex_filter); put(L"Graphics", L"Fps60", g_opt.fps60);
 }
 
 // ---------------------------------------------------------------- menu
 static HMENU menu_bar, menu_slots;
+static HMENU menu_gfx;
 static void refresh_menu() {
+    if (menu_gfx) {
+        CheckMenuRadioItem(menu_gfx, ID_RES1, ID_RES5, ID_RES1 + g_opt.res_scale - 1, MF_BYCOMMAND);
+        CheckMenuRadioItem(menu_gfx, ID_TF0, ID_TF2, ID_TF0 + g_opt.tex_filter, MF_BYCOMMAND);
+        CheckMenuRadioItem(menu_gfx, ID_FPS0, ID_FPS1, ID_FPS0 + g_opt.fps60, MF_BYCOMMAND);
+    }
     if (!menu_slots) return;
     for (int i = 0; i < 5; ++i) CheckMenuItem(menu_slots, ID_SLOT1 + i, MF_BYCOMMAND | (g_opt.state_slot == i + 1 ? MF_CHECKED : MF_UNCHECKED));
     auto label = [](HMENU m, UINT id, const wchar_t* text, int vk) {
@@ -78,6 +89,17 @@ void options_attach_menu(HWND w) {
     HMENU opt = CreatePopupMenu();
     AppendMenuW(opt, MF_STRING, ID_CONTROLS, L"&Controls...");
     AppendMenuW(opt, MF_STRING, ID_AUDIO, L"&Audio...");
+    menu_gfx = CreatePopupMenu();
+    static const wchar_t* const RES[5] = {L"1x  (original, 400x240)", L"2x  (800x480)", L"3x  (1200x720)", L"4x  (1600x960)", L"5x  (2000x1200)"};
+    for (int i = 0; i < 5; ++i) AppendMenuW(menu_gfx, MF_STRING, ID_RES1 + i, (std::wstring(L"Resolution: ") + RES[i]).c_str());
+    AppendMenuW(menu_gfx, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu_gfx, MF_STRING, ID_TF0, L"Textures: as the game asks");
+    AppendMenuW(menu_gfx, MF_STRING, ID_TF0 + 1, L"Textures: smooth (bilinear, 3D only)");
+    AppendMenuW(menu_gfx, MF_STRING, ID_TF2, L"Textures: smoothest (trilinear + anisotropic, 3D only)");
+    AppendMenuW(menu_gfx, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu_gfx, MF_STRING, ID_FPS0, L"Frame rate: original");
+    AppendMenuW(menu_gfx, MF_STRING, ID_FPS1, L"Frame rate: 60 fps patch (experimental)");
+    AppendMenuW(opt, MF_POPUP, (UINT_PTR)menu_gfx, L"&Graphics");
     AppendMenuW(menu_bar, MF_POPUP, (UINT_PTR)emu, L"&Game");
     AppendMenuW(menu_bar, MF_POPUP, (UINT_PTR)opt, L"&Options");
     cheats_attach_menu(menu_bar);
@@ -227,6 +249,9 @@ static void open_audio(HWND owner) {
 // ---------------------------------------------------------------- dispatch
 bool options_on_command(HWND w, WPARAM wp) {
     int id = LOWORD(wp);
+    if (id >= ID_RES1 && id <= ID_RES5) { g_opt.res_scale = id - ID_RES1 + 1; options_save(); refresh_menu(); if (g_opt_hooks.graphics_changed) g_opt_hooks.graphics_changed(); return true; }
+    if (id >= ID_TF0 && id <= ID_TF2) { g_opt.tex_filter = id - ID_TF0; options_save(); refresh_menu(); if (g_opt_hooks.graphics_changed) g_opt_hooks.graphics_changed(); return true; }
+    if (id == ID_FPS0 || id == ID_FPS1) { g_opt.fps60 = id - ID_FPS0; options_save(); refresh_menu(); if (g_opt_hooks.graphics_changed) g_opt_hooks.graphics_changed(); return true; }
     if (id == ID_SAVE) { do_save(); return true; }
     if (id == ID_LOAD) { do_load(); return true; }
     if (id >= ID_SLOT1 && id <= ID_SLOT5) { set_slot(id - ID_SLOT1 + 1); return true; }

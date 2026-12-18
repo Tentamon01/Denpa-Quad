@@ -16,6 +16,9 @@ struct Options {
     int vol_master = 100, vol_music = 100, vol_sfx = 100;   // percent
     int state_slot = 1;          // 1..5
     float fast_forward_speed = 0; // 0 = as fast as possible, else a multiple of normal speed
+    int res_scale = 1;           // internal resolution multiplier 1..5
+    int tex_filter = 0;          // 0 original, 1 bilinear, 2 trilinear + anisotropic
+    int fps60 = 0;               // 1 = patch the game to draw 60 new frames per second
 };
 extern Options g_opt;
 
@@ -24,6 +27,7 @@ struct OptionsHooks {
     bool (*save_state)(int slot) = nullptr;
     bool (*load_state)(int slot) = nullptr;
     void (*status)(const std::wstring& text) = nullptr;    // short message in the window title
+    void (*graphics_changed)() = nullptr;                  // resolution / filtering / frame rate option changed
 };
 extern OptionsHooks g_opt_hooks;
 

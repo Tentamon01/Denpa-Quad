@@ -293,6 +293,8 @@ static HWND display_hwnd = nullptr;
 static bool host_running = true;
 static uint32_t hid_previous = 0, hid_index = 0, hid_last_keys = 0;
 static std::vector<uint32_t> display_pixels(400 * 480);
+static bool gl_presented = false;
+static std::vector<uint32_t> hires_pixels; static int hires_scale = 1;      // window image when the internal resolution is above 1x (400S x 480S)
 static bool gx_range(uint32_t a, uint32_t n);
 
 static float cam_yaw = 0, cam_pitch = 0;
@@ -324,10 +326,14 @@ static LRESULT CALLBACK display_proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     if (m == WM_CLOSE) { host_running = false; DestroyWindow(w); display_hwnd = nullptr; return 0; }
     if (m == WM_PAINT) {
         PAINTSTRUCT ps; HDC dc = BeginPaint(w, &ps);
+        if (gl_presented) { EndPaint(w, &ps); return 0; }          // the GPU draws the window
         RECT r; GetClientRect(w, &r);
-        BITMAPINFO bi{}; bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER); bi.bmiHeader.biWidth = 400;
-        bi.bmiHeader.biHeight = -480; bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
-        StretchDIBits(dc, 0, 0, r.right, r.bottom, 0, 0, 400, 480, display_pixels.data(), &bi, DIB_RGB_COLORS, SRCCOPY);
+        const int S = hires_scale > 1 && hires_pixels.size() == (size_t)400 * 480 * hires_scale * hires_scale ? hires_scale : 1;
+        const std::vector<uint32_t>& img = S > 1 ? hires_pixels : display_pixels;
+        BITMAPINFO bi{}; bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER); bi.bmiHeader.biWidth = 400 * S;
+        bi.bmiHeader.biHeight = -480 * S; bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+        SetStretchBltMode(dc, S > 1 ? HALFTONE : COLORONCOLOR); SetBrushOrgEx(dc, 0, 0, nullptr);       // downscaling a large image: average, do not drop pixels
+        StretchDIBits(dc, 0, 0, r.right, r.bottom, 0, 0, 400 * S, 480 * S, img.data(), &bi, DIB_RGB_COLORS, SRCCOPY);
         EndPaint(w, &ps); return 0;
     }
     return DefWindowProcW(w, m, wp, lp);
@@ -483,6 +489,11 @@ static void host_update_input() {
         hid_previous = keys;
     }
 }
+static void apply_graphics_options() {
+    int scale = g_opt.res_scale; if (const char* e = getenv("DENPA_SCALE")) scale = std::max(1, std::min(5, atoi(e)));
+    int filt = g_opt.tex_filter; if (const char* e = getenv("DENPA_FILTER")) filt = std::max(0, std::min(2, atoi(e)));
+    pica_gl_set_filter(filt); pica_gl_set_scale(scale);
+}
 static void display_update() {
     auto draw = [&](uint32_t phys, uint32_t xoff, uint32_t yoff, uint32_t w, uint32_t h) {
         // LCD registers contain physical addresses. VRAM's process-visible alias starts at 0x1F000000.
@@ -500,6 +511,24 @@ static void display_update() {
     std::fill(display_pixels.begin(), display_pixels.end(), 0xFF101018u);
     draw(gpu_regs[0x00400468/4], 0, 0, 400, 240);
     draw(gpu_regs[0x00400568/4], 40, 240, 320, 240);
+    const int S = pica_gl_ready() ? pica_gl_scale() : 1;
+    gl_presented = false;
+    if (S > 1 && display_hwnd && !getenv("DENPA_HEADLESS") && !getenv("DENPA_DUMP_FRAME")) {      // normal play: the GPU shows the picture, nothing is read back
+        auto to_va = [](uint32_t phys) { return phys >= 0x18000000 && phys < 0x18600000 ? 0x1F000000 + phys - 0x18000000 : phys >= 0x20000000 && phys < 0x28000000 ? 0x14000000 + phys - 0x20000000 : phys; };
+        gl_presented = pica_gl_present(display_hwnd, to_va(gpu_regs[0x00400468/4]), to_va(gpu_regs[0x00400568/4]));
+    }
+    if (S > 1 && !gl_presented) {                                                   // compose the window image at S times the size
+        const size_t HW = 400u * S, HH = 480u * S;
+        hires_pixels.assign(HW * HH, 0xFF101018u);
+        auto to_va = [](uint32_t phys) { return phys >= 0x18000000 && phys < 0x18600000 ? 0x1F000000 + phys - 0x18000000 : phys >= 0x20000000 && phys < 0x28000000 ? 0x14000000 + phys - 0x20000000 : phys; };
+        auto screen = [&](uint32_t reg, uint32_t xoff, uint32_t yoff, uint32_t w) {
+            uint32_t* dst = &hires_pixels[((size_t)yoff * S) * HW + (size_t)xoff * S];
+            if (pica_gl_read_screen(to_va(gpu_regs[reg / 4]), w, dst, HW)) return;
+            for (uint32_t y = 0; y < 240u * S; ++y) for (uint32_t x = 0; x < w * (uint32_t)S; ++x) dst[(size_t)y * HW + x] = display_pixels[(size_t)(y / S + yoff) * 400 + x / S + xoff];   // no high-resolution copy: enlarge the native pixels
+        };
+        screen(0x00400468, 0, 0, 400); screen(0x00400568, 40, 240, 320);
+        hires_scale = S;
+    } else hires_scale = 1;
     // DENPA_DUMP_FRAME=<path.bmp>, DENPA_DUMP_VBLANK=<n>[,<n>...]: every listed vblank is written as <path>_<n>.bmp (a single one as <path>)
     static std::vector<unsigned> dump_at; static bool dump_parsed = false; static size_t dump_next = 0; static bool dumped = false;
     const char* dump_path = getenv("DENPA_DUMP_FRAME");
@@ -518,10 +547,13 @@ static void display_update() {
             BITMAPFILEHEADER fh{}; BITMAPINFOHEADER bi{};
             fh.bfType = 0x4D42; fh.bfOffBits = sizeof(fh) + sizeof(bi);
             fh.bfSize = fh.bfOffBits + (DWORD)(display_pixels.size() * sizeof(uint32_t));
-            bi.biSize = sizeof(bi); bi.biWidth = 400; bi.biHeight = -480;
+            const bool hi = hires_scale > 1 && getenv("DENPA_DUMP_HIRES");
+            const std::vector<uint32_t>& dimg = hi ? hires_pixels : display_pixels;
+            fh.bfSize = fh.bfOffBits + (DWORD)(dimg.size() * sizeof(uint32_t));
+            bi.biSize = sizeof(bi); bi.biWidth = hi ? 400 * hires_scale : 400; bi.biHeight = hi ? -480 * hires_scale : -480;
             bi.biPlanes = 1; bi.biBitCount = 32; bi.biCompression = BI_RGB;
             fwrite(&fh, sizeof(fh), 1, f); fwrite(&bi, sizeof(bi), 1, f);
-            fwrite(display_pixels.data(), sizeof(uint32_t), display_pixels.size(), f); fclose(f);
+            fwrite(dimg.data(), sizeof(uint32_t), dimg.size(), f); fclose(f);
             dumped = true;
             uint32_t top = gpu_regs[0x00400468/4], va = top >= 0x18000000 && top < 0x18600000 ? 0x1F000000 + top - 0x18000000 : top;
             trace_once(fmt("LCD dump %s top %08x mapped %08x first bytes %02x %02x %02x", dump_path, top, va,
@@ -921,6 +953,7 @@ static void gx_process_queue_inner() {
             uint64_t srcsz = (uint64_t)iw * ih * inbpp, dstsz = (uint64_t)ow * oh * outbpp;
             trace_once(fmt("GX display transfer %08x -> %08x %ux%u to %ux%u fmt %u/%u flags %08x", a,b,iw,ih,ow,oh,infmt,outfmt,flags));
             if (pica_gl_ready()) { ProfScope ps(2); pica_gl_flush(pica_host(), a, (uint32_t)srcsz); }
+            if (pica_gl_ready() && pica_gl_scale() > 1) { if (iw == ow && ih == oh && !((flags >> 24) & 3)) pica_gl_capture(a, iw, ih, b, (flags & 1) != 0); else pica_gl_invalidate_capture(b); }
             bool rgba_to_rgb = infmt == 0 && outfmt == 1;
             if (iw && ih && ow && oh && inbpp && (inbpp == outbpp || rgba_to_rgb) && srcsz <= 0x1000000 && dstsz <= 0x1000000 && gx_range(a, (uint32_t)srcsz) && gx_range(b, (uint32_t)dstsz)) {
                 bool block32 = (flags & 0x00010000) != 0;
@@ -2761,7 +2794,7 @@ int main(int argc, char** argv) {
       if (const char* sr = getenv("DENPA_SAVE_ROOT")) save_root = sr;              // testing: keep the player's saves untouched
       host_mkdirs(save_root);
       state_game = k == std::string::npos ? dir : dir.substr(k + 1);
-      options_load(state_game); cheats_load(state_game); g_opt_hooks.status = show_status; g_opt_hooks.save_state = request_save; g_opt_hooks.load_state = request_load; }
+      options_load(state_game); cheats_load(state_game); g_opt_hooks.graphics_changed = apply_graphics_options; g_opt_hooks.status = show_status; g_opt_hooks.save_state = request_save; g_opt_hooks.load_state = request_load; }
     DWORD limit = argc > 3 ? atoi(argv[3]) * 1000 : 0;
     cxi = fopen(argv[2], "rb"); if (!cxi) { printf("cannot open cxi\n"); return 1; }
     uint8_t h[0x200];
@@ -2835,7 +2868,7 @@ int main(int argc, char** argv) {
     commit(0x1F000000, 0x600000);                  // VRAM
     AddVectoredExceptionHandler(1, crash);
     display_init();
-    if (!getenv("DENPA_SOFTWARE")) pica_gl_init();
+    if (!getenv("DENPA_SOFTWARE")) { pica_gl_init(getenv("DENPA_HEADLESS") ? nullptr : display_hwnd); apply_graphics_options(); }
     pano_job = std::async(std::launch::async, pano_build).share();
     audio_load_title(dir);
     audio_init();

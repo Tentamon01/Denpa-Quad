@@ -40,6 +40,11 @@ typedef void(APIENTRY* PFNGLDISABLEVERTEXATTRIBARRAYPROC)(GLuint);
 typedef void(APIENTRY* PFNGLGETPROGRAMBINARYPROC)(GLuint, GLsizei, GLsizei*, GLenum*, void*);
 typedef void(APIENTRY* PFNGLPROGRAMBINARYPROC)(GLuint, GLenum, const void*, GLsizei);
 typedef void(APIENTRY* PFNGLPROGRAMPARAMETERIPROC)(GLuint, GLenum, GLint);
+typedef void(APIENTRY* PFNGLBLITFRAMEBUFFERPROC)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum);
+typedef void(APIENTRY* PFNGLGENERATEMIPMAPPROC)(GLenum);
+static PFNGLBLITFRAMEBUFFERPROC p_glBlitFramebuffer; static PFNGLGENERATEMIPMAPPROC p_glGenerateMipmap;
+#define GL_READ_FRAMEBUFFER_ 0x8CA8
+#define GL_DRAW_FRAMEBUFFER_ 0x8CA9
 static PFNGLGETPROGRAMBINARYPROC p_glGetProgramBinary; static PFNGLPROGRAMBINARYPROC p_glProgramBinary; static PFNGLPROGRAMPARAMETERIPROC p_glProgramParameteri;
 static uint64_t g_cache_salt = 0;                  // hash of the fragment shader source + GPU/driver strings: binaries from other setups are ignored
 #ifndef GL_ELEMENT_ARRAY_BUFFER
@@ -465,7 +470,10 @@ static GpuVs* gpu_vs_get(const PicaHost& host, uint32_t entry, unsigned nattr, c
 }
 
 // ------------------------------------------------------------------ GL state
-struct Target { uint32_t va, w, h; GLuint fbo = 0, color = 0, depth = 0; uint32_t depth_va = 0; bool dirty = false; unsigned stamp = 0; };
+static int g_scale = 1;          // internal resolution multiplier (1 = original)
+static int g_filter = 0;         // texture filtering of 3D draws: 0 as the game asks, 1 bilinear, 2 trilinear + anisotropic
+static float g_aniso_max = 0.0f;
+struct Target { uint32_t va, w, h; GLuint fbo = 0, color = 0, depth = 0, rfbo = 0, rcolor = 0; uint32_t depth_va = 0; bool dirty = false; unsigned stamp = 0; };
 static unsigned g_stamp = 0;       // bumped whenever a target is drawn to or cleared; newest overlapping target wins on write-back
 static std::vector<Target*> targets;
 static GLuint prog = 0, vao = 0, vbo = 0;
@@ -571,12 +579,16 @@ static bool g_trace = false;
 static int g_draw_in_frame = 0;               // draws since tracing began (for DENPA_VS_TRACE_DRAW)
 void pica_gl_trace(bool on) { if (on && !g_trace) g_draw_in_frame = 0; g_trace = on; }
 
-bool pica_gl_init() {
+static bool g_on_window = false;   // the GL context lives on the game window itself (no context switching when presenting)
+bool pica_gl_init(HWND window) {
+    if (window) { g_hwnd = window; g_on_window = true; }
+    else {
     WNDCLASSW wc{}; wc.lpfnWndProc = DefWindowProcW; wc.hInstance = GetModuleHandleW(nullptr); wc.lpszClassName = L"DenpaGLHost";
     RegisterClassW(&wc);
     g_hwnd = CreateWindowW(wc.lpszClassName, L"gl", WS_OVERLAPPED, 0, 0, 64, 64, nullptr, nullptr, wc.hInstance, nullptr);   // never shown
+    }
     g_dc = GetDC(g_hwnd);
-    PIXELFORMATDESCRIPTOR pfd{}; pfd.nSize = sizeof pfd; pfd.nVersion = 1; pfd.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL;
+    PIXELFORMATDESCRIPTOR pfd{}; pfd.nSize = sizeof pfd; pfd.nVersion = 1; pfd.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
     pfd.iPixelType = PFD_TYPE_RGBA; pfd.cColorBits = 32; pfd.cDepthBits = 24;
     int pf = ChoosePixelFormat(g_dc, &pfd); SetPixelFormat(g_dc, pf, &pfd);
     HGLRC tmp = wglCreateContext(g_dc); wglMakeCurrent(g_dc, tmp);
@@ -588,6 +600,7 @@ bool pica_gl_init() {
         if (g_rc) { wglMakeCurrent(nullptr, nullptr); wglDeleteContext(tmp); wglMakeCurrent(g_dc, g_rc); }
     }
     if (!g_rc) { printf("OpenGL 3.3 core context unavailable\n"); return false; }
+    if (g_on_window) { typedef BOOL(WINAPI* SwapIv)(int); SwapIv si = (SwapIv)wglGetProcAddress("wglSwapIntervalEXT"); if (si) si(0); }
 #define X(T, N) N = (T)wglGetProcAddress(#N); if (!N) { printf("missing GL function %s\n", #N); return false; }
     GLAPI_LIST(X)
 #undef X
@@ -597,12 +610,15 @@ bool pica_gl_init() {
         GLint n = 0; glGetIntegerv(0x821D /*GL_NUM_EXTENSIONS*/, &n);
         if (gsi && mt) for (GLint i = 0; i < n; ++i) { const char* e = (const char*)gsi(0x1F03 /*GL_EXTENSIONS*/, i); if (e && !strcmp(e, "GL_KHR_parallel_shader_compile")) { g_par_compile = true; break; } }
         if (g_par_compile) mt(0xFFFFFFFFu);
+        for (GLint i = 0; i < n && gsi; ++i) { const char* e = (const char*)gsi(0x1F03, i); if (e && !strcmp(e, "GL_EXT_texture_filter_anisotropic")) { glGetFloatv(0x84FF, &g_aniso_max); } }
         printf("GL_KHR_parallel_shader_compile: %s\n", g_par_compile ? "yes (shaders compile in the background)" : "no");
     }
     if (!compile(prog)) return false;
     cur_prog = prog;
     p_glGetProgramBinary = (PFNGLGETPROGRAMBINARYPROC)wglGetProcAddress("glGetProgramBinary"); p_glProgramBinary = (PFNGLPROGRAMBINARYPROC)wglGetProcAddress("glProgramBinary");
     p_glProgramParameteri = (PFNGLPROGRAMPARAMETERIPROC)wglGetProcAddress("glProgramParameteri");
+    p_glBlitFramebuffer = (PFNGLBLITFRAMEBUFFERPROC)wglGetProcAddress("glBlitFramebuffer"); p_glGenerateMipmap = (PFNGLGENERATEMIPMAPPROC)wglGetProcAddress("glGenerateMipmap");
+    if (!p_glBlitFramebuffer || !p_glGenerateMipmap) { printf("missing GL 3.0 framebuffer functions\n"); return false; }
     {   uint64_t hh = 1469598103934665603ull; auto add = [&](const char* t) { for (; t && *t; ++t) { hh ^= (unsigned char)*t; hh *= 1099511628211ull; } hh ^= 0xFF; };
         add(FS_SRC); add((const char*)glGetString(GL_RENDERER)); add((const char*)glGetString(GL_VERSION)); add(VS_SRC); g_cache_salt = hh; }
     glGenVertexArrays(1, &vao); glBindVertexArray(vao);
@@ -613,17 +629,121 @@ bool pica_gl_init() {
     g_ready = true; return true;
 }
 
+// ------------------------------------------------------------------ higher-resolution presentation
+// Every display transfer also copies the (high-resolution) render target it reads into a texture kept under the LCD buffer's address.
+// The window then shows that copy instead of the native-size pixels in guest memory.
+struct Capture { uint32_t key = 0, w = 0, h = 0; GLuint tex = 0, fbo = 0; uint64_t stamp = 0; };
+static std::vector<Capture> g_caps; static uint64_t g_cap_stamp = 0;
+void pica_gl_forget_captures() { for (Capture& c : g_caps) { if (c.fbo) glDeleteFramebuffers(1, &c.fbo); if (c.tex) glDeleteTextures(1, &c.tex); } g_caps.clear(); }
+void pica_gl_invalidate_capture(uint32_t key) { for (size_t i = 0; i < g_caps.size(); ++i) if (g_caps[i].key == key) { glDeleteFramebuffers(1, &g_caps[i].fbo); glDeleteTextures(1, &g_caps[i].tex); g_caps.erase(g_caps.begin() + i); return; } }
+void pica_gl_set_filter(int f) { g_filter = std::max(0, std::min(2, f)); }
+void pica_gl_set_scale(int s) { s = std::max(1, std::min(5, s)); if (s == g_scale) return; g_scale = s; if (g_ready) pica_gl_reset(); }
+int pica_gl_scale() { return g_scale; }
+// The LCD stores the screen sideways, so the capture is rotated into screen orientation on the GPU (sw*S wide, 240*S tall).
+static GLuint g_rot_prog = 0, g_rot_vao = 0;
+static void rot_init() {
+    if (g_rot_prog) return;
+    static const char* vs = "#version 330 core\nout vec2 uv; void main(){ vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2); uv = p; gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0); }\n";
+    static const char* fs = "#version 330 core\nin vec2 uv; out vec4 frag; uniform sampler2D src; uniform int mirror; void main(){ frag = vec4(texture(src, vec2(uv.y, mirror != 0 ? 1.0 - uv.x : uv.x)).rgb, 1.0); }\n";
+    auto mk = [](GLenum t, const char* src) { GLuint sh = glCreateShader(t); glShaderSource(sh, 1, &src, nullptr); glCompileShader(sh); return sh; };
+    GLuint v = mk(GL_VERTEX_SHADER, vs), f = mk(GL_FRAGMENT_SHADER, fs);
+    g_rot_prog = glCreateProgram(); glAttachShader(g_rot_prog, v); glAttachShader(g_rot_prog, f); glLinkProgram(g_rot_prog);
+    glGenVertexArrays(1, &g_rot_vao);
+}
+// src_va/w/h identify the render target a display transfer reads; dst_key is the LCD buffer address it writes.
+void pica_gl_capture(uint32_t src_va, uint32_t w, uint32_t h, uint32_t dst_key, bool flip) {
+    if (!g_ready || g_scale < 2) return;
+    Target* best = nullptr; for (Target* t : targets) if (t->va == src_va && t->w == w && t->h == h && (!best || t->stamp > best->stamp)) best = t;
+    if (!best || w != 240) { pica_gl_invalidate_capture(dst_key); return; }
+    Capture* c = nullptr; for (Capture& k : g_caps) if (k.key == dst_key) c = &k;
+    if (c && (c->w != w || c->h != h)) { pica_gl_invalidate_capture(dst_key); c = nullptr; }
+    if (!c) {
+        if (g_caps.size() >= 8) { size_t old = 0; for (size_t i = 1; i < g_caps.size(); ++i) if (g_caps[i].stamp < g_caps[old].stamp) old = i; pica_gl_invalidate_capture(g_caps[old].key); }
+        Capture n; n.key = dst_key; n.w = w; n.h = h;
+        glGenTextures(1, &n.tex); glBindTexture(GL_TEXTURE_2D, n.tex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, h * g_scale, w * g_scale, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);      // screen orientation: h (= screen width) x w (= 240)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glGenFramebuffers(1, &n.fbo); glBindFramebuffer(GL_FRAMEBUFFER, n.fbo); glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, n.tex, 0);
+        g_caps.push_back(n); c = &g_caps.back();
+    }
+    c->stamp = ++g_cap_stamp; rot_init();
+    glBindFramebuffer(GL_FRAMEBUFFER, c->fbo); glViewport(0, 0, h * g_scale, w * g_scale);
+    glDisable(GL_SCISSOR_TEST); glDisable(GL_DEPTH_TEST); glDisable(GL_BLEND); glDisable(GL_CULL_FACE); glColorMask(1, 1, 1, 1);
+    glUseProgram(g_rot_prog); cur_prog = g_rot_prog;
+    glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, best->color);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glUniform1i(glGetUniformLocation(g_rot_prog, "src"), 0); glUniform1i(glGetUniformLocation(g_rot_prog, "mirror"), flip ? 0 : 1);
+    glBindVertexArray(g_rot_vao); glDrawArrays(GL_TRIANGLES, 0, 3);
+}
+// Draws both screens straight from the GPU into the window (no read-back). Returns false when a capture is missing
+// (the caller then composes the picture on the CPU). The same GL context is made current on the window and handed back.
+static GLuint g_blit_prog = 0;
+bool pica_gl_present(HWND win, uint32_t key_top, uint32_t key_bot) {
+    if (!g_ready || g_scale < 2 || !win) return false;
+    Capture *top = nullptr, *bot = nullptr;
+    for (Capture& k : g_caps) { if (k.key == key_top && k.h == 400) top = &k; if (k.key == key_bot && k.h == 320) bot = &k; }
+    if (!top || !bot) return false;
+    if (!g_on_window || win != g_hwnd) return false;
+    if (!g_blit_prog) {
+        static const char* vs = "#version 330 core\nout vec2 uv; void main(){ vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2); uv = p; gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0); }\n";
+        static const char* fs = "#version 330 core\nin vec2 uv; out vec4 frag; uniform sampler2D src; void main(){ frag = vec4(texture(src, uv).rgb, 1.0); }\n";
+        auto mk = [](GLenum t, const char* src) { GLuint sh = glCreateShader(t); glShaderSource(sh, 1, &src, nullptr); glCompileShader(sh); return sh; };
+        GLuint v = mk(GL_VERTEX_SHADER, vs), f = mk(GL_FRAGMENT_SHADER, fs);
+        g_blit_prog = glCreateProgram(); glAttachShader(g_blit_prog, v); glAttachShader(g_blit_prog, f); glLinkProgram(g_blit_prog);
+    }
+    rot_init();
+    RECT r; GetClientRect(win, &r); int cw = std::max(1, (int)r.right), ch = std::max(1, (int)r.bottom);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDisable(GL_SCISSOR_TEST); glDisable(GL_DEPTH_TEST); glDisable(GL_BLEND); glDisable(GL_CULL_FACE); glColorMask(1, 1, 1, 1);
+    glViewport(0, 0, cw, ch); glClearColor(0x10 / 255.0f, 0x10 / 255.0f, 0x18 / 255.0f, 1); glClear(GL_COLOR_BUFFER_BIT);
+    glUseProgram(g_blit_prog); cur_prog = g_blit_prog; glActiveTexture(GL_TEXTURE0);
+    glUniform1i(glGetUniformLocation(g_blit_prog, "src"), 0); glBindVertexArray(g_rot_vao);
+    auto put = [&](Capture* c, int x0, int y0, int w, int h) {          // window area is 400 x 480 units, y from the top
+        glBindTexture(GL_TEXTURE_2D, c->tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        int vx = x0 * cw / 400, vx2 = (x0 + w) * cw / 400, vyt = y0 * ch / 480, vyb = (y0 + h) * ch / 480;
+        glViewport(vx, ch - vyb, vx2 - vx, vyb - vyt); glDrawArrays(GL_TRIANGLES, 0, 3);
+    };
+    put(top, 0, 0, 400, 240); put(bot, 40, 240, 320, 240);
+    SwapBuffers(g_dc);
+    return true;
+}
+// Reads the capture for an LCD buffer into `dst` (0xAARRGGBB, `stride` pixels per row) in screen orientation.
+bool pica_gl_read_screen(uint32_t key, uint32_t sw, uint32_t* dst, size_t stride) {
+    if (!g_ready || g_scale < 2) return false;
+    Capture* c = nullptr; for (Capture& k : g_caps) if (k.key == key) c = &k;
+    if (!c || c->w != 240 || c->h != sw) return false;
+    const uint32_t S = (uint32_t)g_scale, W = sw * S, H = 240 * S;
+    static std::vector<uint32_t> px; px.resize((size_t)W * H);
+    glBindFramebuffer(GL_FRAMEBUFFER, c->fbo); glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+    for (uint32_t Y = 0; Y < H; ++Y) {                                         // GL rows run bottom to top
+        const uint32_t* s = &px[(size_t)(H - 1 - Y) * W]; uint32_t* d = dst + (size_t)Y * stride;
+        for (uint32_t X = 0; X < W; ++X) { uint32_t v = s[X]; d[X] = 0xFF000000u | ((v & 0xFF) << 16) | (v & 0xFF00) | ((v >> 16) & 0xFF); }
+    }
+    return true;
+}
+
 // ------------------------------------------------------------------ render targets
 static Target* get_target(uint32_t va, uint32_t w, uint32_t h, uint32_t depth_va, const PicaHost& host) {
     for (Target* t : targets) if (t->va == va && t->w == w && t->h == h) { if (depth_va && !t->depth) { t->depth_va = depth_va; } return t; }
     Target* t = new Target; t->va = va; t->w = w; t->h = h; t->depth_va = depth_va;
+    const uint32_t S = (uint32_t)g_scale;
     glGenTextures(1, &t->color); glBindTexture(GL_TEXTURE_2D, t->color);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w * S, h * S, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glGenFramebuffers(1, &t->fbo); glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t->color, 0);
     glGenRenderbuffers(1, &t->depth); glBindRenderbuffer(GL_RENDERBUFFER, t->depth);
-    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, w, h);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, w * S, h * S);
     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, t->depth);
+    if (S > 1) {                                                   // native-size copy: what the guest sees in its memory
+        glGenTextures(1, &t->rcolor); glBindTexture(GL_TEXTURE_2D, t->rcolor);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glGenFramebuffers(1, &t->rfbo); glBindFramebuffer(GL_FRAMEBUFFER, t->rfbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t->rcolor, 0);
+    }
     // start from the guest's current contents (usually a memory fill ran before)
     std::vector<uint8_t> px((size_t)w * h * 4);
     if (host.in_range(va, w * h * 4)) {
@@ -631,26 +751,28 @@ static Target* get_target(uint32_t va, uint32_t w, uint32_t h, uint32_t depth_va
             const uint8_t* s = host.mem + va + tiled_index(x, h - 1 - y, w) * 4; uint8_t* d = &px[((size_t)y * w + x) * 4];   // memory row 0 = top of the window
             d[0] = s[3]; d[1] = s[2]; d[2] = s[1]; d[3] = s[0];
         }
-        glBindTexture(GL_TEXTURE_2D, t->color);
+        glBindTexture(GL_TEXTURE_2D, S > 1 ? t->rcolor : t->color);
         glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+        if (S > 1) { glBindFramebuffer(GL_READ_FRAMEBUFFER_, t->rfbo); glBindFramebuffer(GL_DRAW_FRAMEBUFFER_, t->fbo); p_glBlitFramebuffer(0, 0, w, h, 0, 0, w * S, h * S, GL_COLOR_BUFFER_BIT, GL_LINEAR); }
     }
-    glClear(GL_DEPTH_BUFFER_BIT);
     glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
+    glClear(GL_DEPTH_BUFFER_BIT);
     GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
-    printf("GL render target %08x %ux%u created, framebuffer status %04x\n", va, w, h, st); fflush(stdout);
+    printf("GL render target %08x %ux%u (x%u) created, framebuffer status %04x\n", va, w, h, S, st); fflush(stdout);
     targets.push_back(t); return t;
 }
 
 // After a save state is loaded: drop every render target; they are re-created from guest memory on next use.
 void pica_gl_reset() {
-    for (Target* t : targets) { glDeleteFramebuffers(1, &t->fbo); glDeleteTextures(1, &t->color); glDeleteRenderbuffers(1, &t->depth); delete t; }
-    targets.clear();
+    for (Target* t : targets) { glDeleteFramebuffers(1, &t->fbo); glDeleteTextures(1, &t->color); glDeleteRenderbuffers(1, &t->depth); if (t->rfbo) { glDeleteFramebuffers(1, &t->rfbo); glDeleteTextures(1, &t->rcolor); } delete t; }
+    targets.clear(); pica_gl_forget_captures();
 }
 
 static void write_back(Target* t, const PicaHost& host) {
     if (!host.in_range(t->va, t->w * t->h * 4)) return;
     std::vector<uint8_t> px((size_t)t->w * t->h * 4);
-    glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
+    if (t->rfbo) { glBindFramebuffer(GL_READ_FRAMEBUFFER_, t->fbo); glBindFramebuffer(GL_DRAW_FRAMEBUFFER_, t->rfbo); p_glBlitFramebuffer(0, 0, t->w * g_scale, t->h * g_scale, 0, 0, t->w, t->h, GL_COLOR_BUFFER_BIT, GL_LINEAR); }
+    glBindFramebuffer(GL_FRAMEBUFFER, t->rfbo ? t->rfbo : t->fbo);
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
     glReadPixels(0, 0, t->w, t->h, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
     size_t lit = 0;
@@ -1105,8 +1227,9 @@ void pica_gl_draw(const PicaHost& host, uint32_t trigger) {
     glBindFramebuffer(GL_FRAMEBUFFER, tg->fbo);
     uint32_t vpw = (uint32_t)(f24(R[0x41]) * 2), vph = (uint32_t)(f24(R[0x43]) * 2);
     if (!vpw || !vph) { vpw = width; vph = height; }
-    glViewport(R[0x68] & 0x3FF, (R[0x68] >> 16) & 0x3FF, vpw, vph);
-    if ((R[0x65] & 3) == 3) { uint32_t x1 = R[0x66] & 0x3FF, y1 = (R[0x66] >> 16) & 0x3FF, x2 = R[0x67] & 0x3FF, y2 = (R[0x67] >> 16) & 0x3FF; glEnable(GL_SCISSOR_TEST); glScissor(x1, y1, x2 - x1 + 1, y2 - y1 + 1); }
+    const uint32_t S = (uint32_t)g_scale;
+    glViewport((R[0x68] & 0x3FF) * S, ((R[0x68] >> 16) & 0x3FF) * S, vpw * S, vph * S);
+    if ((R[0x65] & 3) == 3) { uint32_t x1 = R[0x66] & 0x3FF, y1 = (R[0x66] >> 16) & 0x3FF, x2 = R[0x67] & 0x3FF, y2 = (R[0x67] >> 16) & 0x3FF; glEnable(GL_SCISSOR_TEST); glScissor(x1 * S, y1 * S, (x2 - x1 + 1) * S, (y2 - y1 + 1) * S); }
     else glDisable(GL_SCISSOR_TEST);
     glDisable(GL_CULL_FACE);
     uint32_t dtest = R[0x107];
@@ -1121,6 +1244,7 @@ void pica_gl_draw(const PicaHost& host, uint32_t trigger) {
     } else glDisable(GL_BLEND);
 
     cur_prog = gpu ? gpu->prog : prog; glUseProgram(cur_prog);
+    const bool enhance_tex = g_filter > 0 && dva && (R[0x107] & 1);
     // textures
     int tex_en[3]; static const uint32_t TB[3] = {0x81, 0x91, 0x99}, TA[3] = {0x85, 0x95, 0x9D}, TF[3] = {0x8E, 0x96, 0x9E};
     for (int t = 0; t < 3; ++t) {
@@ -1137,8 +1261,17 @@ void pica_gl_draw(const PicaHost& host, uint32_t trigger) {
         glBindTexture(GL_TEXTURE_2D, id);
         auto wrap = [](unsigned m) { return m == 0 ? GL_CLAMP_TO_EDGE : m == 1 ? GL_CLAMP_TO_BORDER : m == 3 ? GL_MIRRORED_REPEAT : GL_REPEAT; };
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap((cfg >> 12) & 3)); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap((cfg >> 8) & 3));
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, (cfg >> 1) & 1 ? GL_LINEAR : GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, (cfg >> 2) & 1 ? GL_LINEAR : GL_NEAREST);
+        bool lin_mag = (cfg >> 1) & 1, lin_min = (cfg >> 2) & 1;
+        if (enhance_tex) {                                      // 3D draws only: menus and text keep the game's own sampling
+            lin_mag = lin_min = true;
+            if (g_filter >= 2) {
+                static std::set<GLuint> mipped; if (mipped.insert(id).second) p_glGenerateMipmap(GL_TEXTURE_2D);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+                if (g_aniso_max > 1.0f) glTexParameterf(GL_TEXTURE_2D, 0x84FE, std::min(g_aniso_max, 16.0f));
+            }
+        }
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, lin_mag ? GL_LINEAR : GL_NEAREST);
+        if (!(enhance_tex && g_filter >= 2)) { glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, lin_min ? GL_LINEAR : GL_NEAREST); if (g_aniso_max > 1.0f) glTexParameterf(GL_TEXTURE_2D, 0x84FE, 1.0f); }
     }
     // DENPA_UVLOG=1: for draws sampling a 512x512 ETC1A4 texture (the Denpa Man part atlases), print each quad's
     // screen box and the atlas rectangle it uses (atlas pixels, top-left origin).
