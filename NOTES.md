@@ -330,3 +330,24 @@ Stat model (user): stats depend on both body size and antenna, and each antenna 
   DENPA_NO_PARALLEL_COMPILE=1 turn those off. DENPA_VS_DUMP=1 prints the generated GLSL.
 - Diagnostics: DENPA_PROFILE=1 prints "SLOW DRAW" lines (draws over 40 ms, split into shading / textures / submit) and the
   GPU/CPU vertex split.
+
+## Graphics options (all games), `runtime/options.cpp`, `pica_gl.cpp`
+- Options > Graphics writes `[Graphics] Resolution=1..5, TextureFiltering=0..2, Fps60=0/1` to `config\<n>.ini`; the change is applied by the emulation
+  thread at the next vblank (`apply_graphics_now`). Env overrides for tests: `DENPA_SCALE`, `DENPA_FILTER`, `DENPA_FPS60`.
+- **Resolution:** every render target is created S times larger (viewport and scissor scaled). Guest memory still holds native-size pixels:
+  before a write-back or display transfer the big target is blitted down (linear) to a native-size FBO (`Target::rfbo`). On each display
+  transfer `pica_gl_capture` keeps the big image under the LCD buffer's address, rotated (the LCD is stored sideways; the flip bit of the transfer decides
+  the mirror) into screen orientation. `pica_gl_present` then draws both screens from those textures into the window with no read-back: the GL context
+  is created on the game window itself (a hidden window is used in headless runs), `SwapBuffers` with interval 0. If a capture is missing (for example a
+  transfer with scaling) the window falls back to CPU composition (`hires_pixels`, nearest-enlarged native pixels). Dumps: `DENPA_DUMP_HIRES=1`.
+  Cost: 3x is within 1 ms per frame on an RTX 2080 Super; 5x with the smoothest textures about 4 ms.
+- **Texture filtering** applies only to 3D draws (vertex-shader flag in R[0x107]), so 2D menus and fonts keep the game's own sampling.
+  Level 2 adds mipmaps (generated once per texture) and 16x anisotropic where available.
+- **60 fps patch (game 1):** the engine reads a target frame rate byte (object+0x11a, 60 or 30). In battles and dungeons it is 30 and the frame
+  function (0x104914) spins on `GetSystemTick` until the vblank counter at object+0x130 differs from the current one, so a frame takes two vblanks.
+  The patch (`g_fps_loop_lr` in the SVC 0x28 handler) flips that stored counter as soon as the loop starts, so the next frame starts at the next vblank.
+  Setting the byte to 60 instead was tried: it switches the engine to its 60 fps pipeline and stops controller polling in dungeons.
+  Known problem: only part of the logic uses the measured frame time. Dungeon walking and the battle intro/swirl run about 2x too fast, because
+  they advance by a fixed step per frame. To fix scene by scene (find the per-frame steps and scale them by the frame time, or run that
+  logic every second frame).
+

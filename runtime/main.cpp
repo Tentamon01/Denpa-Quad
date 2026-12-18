@@ -67,6 +67,7 @@ struct Thread {
 static std::vector<Thread*> threads;
 static Thread* cur;
 static int64_t now_ns = 0, next_vblank = 16666667;
+static uint32_t g_fps_loop_lr = 0, g_fps_cmp_off = 0; static bool g_fps60 = false;   // per-game: where the game spins for its 30 fps target (set at start-up)
 static uint32_t vblanks = 0;
 static const uint32_t TLS_BASE = 0x1FF82000;
 static int64_t next_dsp_tick = 4888000;
@@ -489,11 +490,15 @@ static void host_update_input() {
         hid_previous = keys;
     }
 }
-static void apply_graphics_options() {
+static volatile bool g_gfx_pending = false;
+static void apply_graphics_now() {
     int scale = g_opt.res_scale; if (const char* e = getenv("DENPA_SCALE")) scale = std::max(1, std::min(5, atoi(e)));
     int filt = g_opt.tex_filter; if (const char* e = getenv("DENPA_FILTER")) filt = std::max(0, std::min(2, atoi(e)));
     pica_gl_set_filter(filt); pica_gl_set_scale(scale);
+    int fps = g_opt.fps60; if (const char* e = getenv("DENPA_FPS60")) fps = atoi(e);
+    g_fps60 = fps != 0; g_gfx_pending = false;
 }
+static void apply_graphics_options() { g_gfx_pending = true; }      // from the menu: applied by the emulation thread at the next vblank (it owns the GL context)
 static void display_update() {
     auto draw = [&](uint32_t phys, uint32_t xoff, uint32_t yoff, uint32_t w, uint32_t h) {
         // LCD registers contain physical addresses. VRAM's process-visible alias starts at 0x1F000000.
@@ -1552,6 +1557,9 @@ bool svc(CPU& c, uint32_t imm) {
         cur->wake = timeout < 0 ? -1 : now_ns + timeout;
         if (cur->objs.empty() && timeout < 0) { cur->waiting = false; r[0] = 0; }
     };
+    // 60 fps option. In battles and dungeons the game targets 30 fps: after each frame it spins on the system tick until the vblank
+    // counter has moved on once more. The patch ends that spin early so the next frame starts at the very next vblank.
+    if (imm == 0x28 && g_fps60 && g_fps_loop_lr && r[14] == g_fps_loop_lr) LD32(r[4] + g_fps_cmp_off) ^= 1;
     now_ns += 2000;
     switch (imm) {
     case 0x01: {                                   // ControlMemory
@@ -1644,7 +1652,8 @@ bool svc(CPU& c, uint32_t imm) {
         return false;
     }
     case 0x23: ok(); return false;
-    case 0x24: wait({r[0]}, false, (int64_t)(r[2] | ((uint64_t)r[3] << 32)), false); return true;
+    case 0x24:
+        wait({r[0]}, false, (int64_t)(r[2] | ((uint64_t)r[3] << 32)), false); return true;
     case 0x25: {
         std::vector<uint32_t> hs; for (uint32_t i = 0; i < r[2]; i++) hs.push_back(LD32(r[1] + 4 * i));
         if (getenv("DENPA_TRACE_WAITN") && svc_counts[c.id & 63][0x25] <= 4) {
@@ -1984,6 +1993,7 @@ static void clock_tick() {
 }
 static void vblank() {
     vblanks++;
+    if (g_gfx_pending && pica_gl_ready()) apply_graphics_now();
     clock_tick();
     denpa_import_tick(vblanks);
     warp_tick(vblanks);
@@ -2794,6 +2804,7 @@ int main(int argc, char** argv) {
       if (const char* sr = getenv("DENPA_SAVE_ROOT")) save_root = sr;              // testing: keep the player's saves untouched
       host_mkdirs(save_root);
       state_game = k == std::string::npos ? dir : dir.substr(k + 1);
+      if (state_game == "1") { g_fps_loop_lr = 0x104948; g_fps_cmp_off = 0x130; }   // where game 1 spins for its 30 fps target
       options_load(state_game); cheats_load(state_game); g_opt_hooks.graphics_changed = apply_graphics_options; g_opt_hooks.status = show_status; g_opt_hooks.save_state = request_save; g_opt_hooks.load_state = request_load; }
     DWORD limit = argc > 3 ? atoi(argv[3]) * 1000 : 0;
     cxi = fopen(argv[2], "rb"); if (!cxi) { printf("cannot open cxi\n"); return 1; }
@@ -2868,7 +2879,7 @@ int main(int argc, char** argv) {
     commit(0x1F000000, 0x600000);                  // VRAM
     AddVectoredExceptionHandler(1, crash);
     display_init();
-    if (!getenv("DENPA_SOFTWARE")) { pica_gl_init(getenv("DENPA_HEADLESS") ? nullptr : display_hwnd); apply_graphics_options(); }
+    if (!getenv("DENPA_SOFTWARE")) { pica_gl_init(getenv("DENPA_HEADLESS") ? nullptr : display_hwnd); apply_graphics_now(); }
     pano_job = std::async(std::launch::async, pano_build).share();
     audio_load_title(dir);
     audio_init();
