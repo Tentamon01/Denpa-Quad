@@ -354,3 +354,9 @@ Stat model (user): stats depend on both body size and antenna, and each antenna 
   code block changes a guest word) and `DENPA_SKIP=<pcs>` (skip a guest function on odd vblanks). Still to check: attack animations, damage numbers, menus, cutscenes.
 - `runtime/warp.cpp` is developer only: gitignored, not in releases (build.ps1 compiles it only if the file exists; without it `warp.h` supplies empty stubs).
 
+
+### 60 fps: which scenes (game 1)
+- The hook only acts while the scene manager (0x10258c) holds a scene whose vtable is in `g_fps_scene_vt` (game 1: dungeon walking, 0x2de754). Battle is vtable 0x2dea90.
+  Found with `DENPA_SCENE_LOG=1`. Outside the allowed scenes the game keeps its 30 fps loop and nominal frame time 1/30.
+- Battle at 60 fps (tested, 18 Dec): the swirl was fine after the frame-time fix, but enemy attack sequences and their messages ran about 2x too fast (frame-counted
+  timers inside the battle scene), so battle stays at 30 fps until those timers are found. Other test helpers: `DENPA_PEEK=<addr>:<words>`.

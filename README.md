@@ -25,8 +25,8 @@ What works around the games:
   Cheats (Gateway / Action Replay codes in `cheats\<n>.txt`), Denpa Men > Import from launcher (game 1).
 - **Graphics** (Options > Graphics, saved per game): internal resolution 1x to 5x (the 3D and the menus are drawn at the higher size and shown
   straight from the GPU), texture smoothing for 3D (bilinear, or trilinear + anisotropic), and an **experimental 60 fps patch** (game 1 only for now):
-  battles and dungeons run at 30 fps on the 3DS; the patch starts each frame at the next screen refresh and halves the game's nominal frame time, so
-  dungeon walking and the battle swirl keep their normal speed. Other fixed-step animations may still be too fast (being checked scene by scene), so it is off by default.
+  walking in dungeons runs at 60 fps (the game's frame time is halved, so the speed stays right). Battles and the other scenes stay at the game's own
+  30 fps for now: their animations and text are counted in frames and ran twice too fast at 60. More scenes will be added one by one. Off by default.
 - **Hotkeys** (rebindable): Tab fast-forward (hold), F5 save state, F8 load state, F6 next slot.
 - **Controls** (defaults): arrows, Z = A, X = B, A = X, S = Y, Q/E = L/R, Shift = Select, Enter = Start (Options > Controls).
   Right mouse drag turns the virtual camera; left click on the bottom screen is a touch.

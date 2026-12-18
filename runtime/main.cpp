@@ -67,7 +67,7 @@ struct Thread {
 static std::vector<Thread*> threads;
 static Thread* cur;
 static int64_t now_ns = 0, next_vblank = 16666667;
-static uint32_t g_fps_obj = 0;
+static uint32_t g_fps_obj = 0, g_scene_vt = 0, g_fps_scene_vt = 0;   // g_fps_scene_vt: the one scene (game 1: dungeon walking) that is verified for 60 fps
 static std::vector<uint32_t> g_skip_pcs; static uint32_t g_watch_addr = 0, g_watch_val = 0; static int g_watch_n = 0;
 static uint32_t g_fps_loop_lr = 0, g_fps_cmp_off = 0; static bool g_fps60 = false;   // per-game: where the game spins for its 30 fps target (set at start-up)
 static uint32_t vblanks = 0;
@@ -1563,9 +1563,11 @@ bool svc(CPU& c, uint32_t imm) {
     // 60 fps option. In battles and dungeons the game targets 30 fps: after each frame it spins on the system tick until the vblank
     // counter has moved on once more. The patch ends that spin early so the next frame starts at the very next vblank.
     if (imm == 0x28 && g_fps60 && g_fps_loop_lr && r[14] == g_fps_loop_lr) {
-        LD32(r[4] + g_fps_cmp_off) ^= 1;
         g_fps_obj = r[4];
-        if (LD32(r[4] + 0x114) == 0x3d088889) LD32(r[4] + 0x114) = 0x3c888889;   // the game's nominal frame time (hero walking, intros) 1/30 s -> 1/60 s
+        if (g_scene_vt == g_fps_scene_vt) {                                      // only scenes checked for 60 fps; everything else stays at the game's 30 fps
+            LD32(r[4] + g_fps_cmp_off) ^= 1;
+            if (LD32(r[4] + 0x114) == 0x3d088889) LD32(r[4] + 0x114) = 0x3c888889;   // the game's nominal frame time (hero walking) 1/30 s -> 1/60 s
+        } else if (LD32(r[4] + 0x114) == 0x3c888889 && LD8(r[4] + 0x11a) == 30) LD32(r[4] + 0x114) = 0x3d088889;   // left such a scene: back to 1/30
     }
     now_ns += 2000;
     switch (imm) {
@@ -2001,6 +2003,9 @@ static void clock_tick() {
 static void vblank() {
     vblanks++;
     if (g_gfx_pending && pica_gl_ready()) apply_graphics_now();
+    if (const char* pk = getenv("DENPA_PEEK")) {                    // testing: DENPA_PEEK=<hex addr>:<words> prints guest words every 30 vblanks
+        if (vblanks % 30 == 0) { uint32_t a = strtoul(pk, (char**)&pk, 16); int n = *pk == ':' ? atoi(pk + 1) : 8; printf("[peek v%u %08x]", vblanks, a); for (int i = 0; i < n; ++i) printf(" %08x", page_committed[(a + 4 * i) >> 12] ? LD32(a + 4 * i) : 0); printf("\n"); }
+    }
     if (const char* md = getenv("DENPA_MEMDUMP")) {                  // testing: DENPA_MEMDUMP=<vblank>[,<vblank>...] writes the app heap to build\heap_<vblank>.bin
         for (const char* q = md; *q; ) { unsigned v = (unsigned)strtoul(q, (char**)&q, 10); if (v == vblanks) { FILE* f = fopen(fmt("build\\heap_%u.bin", v).c_str(), "wb"); if (f) { static uint8_t zero[4096]; for (uint32_t pg = 0x08000; pg < 0x0C000; ++pg) fwrite(page_committed[pg] ? M + ((uint64_t)pg << 12) : zero, 1, 4096, f); fclose(f); } } if (*q == ',') ++q; else break; }
     }
@@ -2814,7 +2819,7 @@ int main(int argc, char** argv) {
       if (const char* sr = getenv("DENPA_SAVE_ROOT")) save_root = sr;              // testing: keep the player's saves untouched
       host_mkdirs(save_root);
       state_game = k == std::string::npos ? dir : dir.substr(k + 1);
-      if (state_game == "1") { g_fps_loop_lr = 0x104948; g_fps_cmp_off = 0x130; }   // where game 1 spins for its 30 fps target
+      if (state_game == "1") { g_fps_loop_lr = 0x104948; g_fps_cmp_off = 0x130; g_fps_scene_vt = 0x2de754; }   // where game 1 spins for its 30 fps target
       options_load(state_game); cheats_load(state_game); g_opt_hooks.graphics_changed = apply_graphics_options; g_opt_hooks.status = show_status; g_opt_hooks.save_state = request_save; g_opt_hooks.load_state = request_load; }
     DWORD limit = argc > 3 ? atoi(argv[3]) * 1000 : 0;
     cxi = fopen(argv[2], "rb"); if (!cxi) { printf("cannot open cxi\n"); return 1; }
@@ -2959,6 +2964,8 @@ int main(int argc, char** argv) {
                 LARGE_INTEGER pt0; if (prof_on) QueryPerformanceCounter(&pt0);
                 uint32_t entry_pc = c.pc;
                 if (hook_pc) hook_check(c);
+                if (c.pc == 0x10258c && g_fps_scene_vt && page_committed[c.r[0] >> 12]) { uint32_t sc = LD32(c.r[0]); g_scene_vt = sc && page_committed[sc >> 12] ? LD32(sc) : 0; }
+                if (c.pc == 0x10258c && getenv("DENPA_SCENE_LOG") && page_committed[c.r[0] >> 12]) { static uint32_t lastv = 0; uint32_t sc = LD32(c.r[0]); uint32_t vt = sc && page_committed[sc >> 12] ? LD32(sc) : 0; if (vt != lastv) { lastv = vt; printf("[scene v%u] manager %08x scene %08x vtable %08x\n", vblanks, c.r[0], sc, vt); } }
                 if (!g_skip_pcs.empty() && (vblanks & 1)) for (uint32_t f : g_skip_pcs) if (c.pc == f) { c.pc = c.r[14]; break; }   // DENPA_SKIP experiment
                 if (g_warp_active) warp_on_dispatch(c);
                 if (c.pc & 1) thumb(c);
