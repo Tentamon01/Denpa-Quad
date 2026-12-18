@@ -54,7 +54,7 @@ dotnet build launcher -c Release -o build\launcher
 .\Launcher.bat          # or just: .\play1.bat
 ```
 
-`play1.bat` starts game 1 directly. The launcher's PLAY button does the same.
+In the launcher, click **ROM…** on a game card, pick your decrypted file, and answer Yes to set it up (extract + build, in a progress window). PLAY unlocks when that is done. `play1.bat` starts game 1 directly.
 
 ## Folders
 

@@ -33,7 +33,7 @@ class MainForm : Form
     };
     readonly string root;                       // project folder (holds build\, extracted\, saves\ ...)
     readonly WaveBackground bg = new() { Dock = DockStyle.Fill };
-    readonly Panel gamesPage, denpaPage;
+    Panel gamesPage, denpaPage;
     readonly PillButton navGames = new() { Text = "Games" }, navDenpa = new() { Text = "Denpa Men" };
 
     public MainForm()
@@ -68,6 +68,14 @@ class MainForm : Form
         SelectTab(0);
     }
 
+    void RefreshGames()
+    {
+        var old = gamesPage; var vis = old.Visible;
+        gamesPage = BuildGamesPage();
+        gamesPage.Bounds = old.Bounds; gamesPage.Anchor = old.Anchor; gamesPage.Visible = vis;
+        old.Parent.Controls.Add(gamesPage); old.Parent.Controls.Remove(old); old.Dispose();
+    }
+
     public void SelectTab(int i)
     {
         gamesPage.Visible = i == 0; denpaPage.Visible = i == 1;
@@ -83,6 +91,66 @@ class MainForm : Form
         return Directory.GetCurrentDirectory();
     }
     string P(params string[] parts) => Path.Combine(new[] { root }.Concat(parts).ToArray());
+
+    // ------------------------------------------------------------------ game files (ROMs)
+    // The player picks each game's file once; the choice is kept in denpa\roms.ini ("<n>=<path>").
+    // With nothing chosen, a file with the default name in the project folder is used.
+    string RomsIni => P("denpa", "roms.ini");
+    string RomPath(GameInfo g)
+    {
+        if (File.Exists(RomsIni))
+            foreach (var line in File.ReadAllLines(RomsIni))
+            {
+                var i = line.IndexOf('=');
+                if (i > 0 && line[..i].Trim() == g.Number.ToString() && File.Exists(line[(i + 1)..].Trim())) return line[(i + 1)..].Trim();
+            }
+        var def = P(g.Rom);
+        return File.Exists(def) ? def : null;
+    }
+    void SetRomPath(GameInfo g, string path)
+    {
+        Directory.CreateDirectory(P("denpa"));
+        var lines = File.Exists(RomsIni) ? File.ReadAllLines(RomsIni).Where(l => !l.StartsWith(g.Number + "=")).ToList() : new List<string>();
+        lines.Add($"{g.Number}={path}");
+        File.WriteAllLines(RomsIni, lines);
+    }
+    void ChooseRom(GameInfo g)
+    {
+        using var dlg = new OpenFileDialog
+        {
+            Title = $"Choose your decrypted file for {g.Title}",
+            Filter = "3DS game dumps (*.cxi;*.3ds;*.cci)|*.cxi;*.3ds;*.cci|All files (*.*)|*.*",
+            FileName = g.Rom,
+        };
+        if (dlg.ShowDialog(this) != DialogResult.OK) return;
+        SetRomPath(g, dlg.FileName);
+        RefreshGames();
+        if (!File.Exists(P("build", $"denpa{g.Number}.exe")) &&
+            MessageBox.Show(this, "Extract and build this game now? It takes a few minutes the first time and opens a progress window.", "Set up " + g.Title, MessageBoxButtons.YesNo) == DialogResult.Yes)
+            SetUpGame(g, dlg.FileName);
+    }
+    // Extracts the chosen file and builds the game in a visible window (needs Python and the Visual Studio C++ build tools).
+    void SetUpGame(GameInfo g, string rom)
+    {
+        var problems = new List<string>();
+        try { using var py = Process.Start(new ProcessStartInfo("python", "--version") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true }); py.WaitForExit(); if (py.ExitCode != 0) problems.Add("Python 3.10 or newer"); }
+        catch { problems.Add("Python 3.10 or newer (python.exe on the PATH)"); }
+        var vsw = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "Microsoft Visual Studio", "Installer", "vswhere.exe");
+        if (!File.Exists(vsw)) problems.Add("Visual Studio 2022 Build Tools with \"Desktop development with C++\"");
+        if (problems.Count > 0)
+        {
+            MessageBox.Show(this, "Setting up a game needs:\n\n  - " + string.Join("\n  - ", problems) + "\n\nInstall these and try again. (The README lists everything.)", "Missing tools");
+            return;
+        }
+        var cmd = $"-NoProfile -ExecutionPolicy Bypass -Command \"& '{P("setup.ps1")}' -Game {g.Number} -Rom '{rom.Replace("'", "''")}' -Build; if ($LASTEXITCODE -ne 0) {{ Write-Host 'Setup failed.' -ForegroundColor Red }} else {{ Write-Host 'Done. You can close this window.' -ForegroundColor Green }}; Read-Host 'Press Enter to close'\"";
+        try
+        {
+            var p = Process.Start(new ProcessStartInfo("powershell.exe", cmd) { WorkingDirectory = root, UseShellExecute = true });
+            p.EnableRaisingEvents = true;
+            p.Exited += (_, _) => BeginInvoke(() => RefreshGames());
+        }
+        catch (Exception ex) { MessageBox.Show(this, ex.Message, "Could not start the setup"); }
+    }
     static Panel Clear() => new() { BackColor = Color.Transparent };
 
     // ------------------------------------------------------------------ games
@@ -99,9 +167,10 @@ class MainForm : Form
 
     Control GameCard(GameInfo g)
     {
-        string exe = P("build", $"denpa{g.Number}.exe"), data = P("extracted", g.Number.ToString()), rom = P(g.Rom);
-        bool ready = File.Exists(exe) && Directory.Exists(data) && File.Exists(rom);
-        string status = ready ? "Ready to play" : !File.Exists(rom) ? "Game file missing" : !Directory.Exists(data) ? "Not extracted yet" : "Not built yet";
+        string exe = P("build", $"denpa{g.Number}.exe"), data = P("extracted", g.Number.ToString()), rom = RomPath(g);
+        bool hasRom = rom != null, built = File.Exists(exe) && Directory.Exists(data);
+        bool ready = hasRom && built;
+        string status = ready ? "Ready to play" : !hasRom ? "Choose your game file" : "Needs setup";
         Color accent = Theme.GameAccent[g.Number - 1];
         var card = new CardPanel { Accent = accent, Band = 10 };
         var logo = BannerArt.Logo(root, g.Number);
@@ -133,10 +202,13 @@ class MainForm : Form
         var play = new PillButton { Text = "PLAY", Base = accent, Enabled = ready, Size = new Size(140, 52) };
         play.Click += (_, _) =>
         {
-            try { Process.Start(new ProcessStartInfo(exe) { WorkingDirectory = root, UseShellExecute = false, ArgumentList = { Path.Combine("extracted", g.Number.ToString()), g.Rom } }); }
+            try { Process.Start(new ProcessStartInfo(exe) { WorkingDirectory = root, UseShellExecute = false, ArgumentList = { Path.Combine("extracted", g.Number.ToString()), rom } }); }
             catch (Exception ex) { MessageBox.Show(this, ex.Message, "Could not start the game"); }
         };
-        PillButton Small(string text, Action a) { var b = new PillButton { Text = text, Small = true, Base = Color.FromArgb(120, 150, 200), Size = new Size(78, 34) }; b.Click += (_, _) => a(); return b; }
+        PillButton Small(string text, Action a) { var b = new PillButton { Text = text, Small = true, Base = Color.FromArgb(120, 150, 200), Size = new Size(66, 34) }; b.Click += (_, _) => a(); return b; }
+        var file = Small("ROM…", () => ChooseRom(g));
+        var setup = new PillButton { Text = "Set up", Small = true, Base = Color.FromArgb(70, 170, 90), Size = new Size(78, 34), Visible = hasRom && !built };
+        setup.Click += (_, _) => SetUpGame(g, rom);
         var saves = Small("Saves", () => OpenFolder(P("saves", g.Number.ToString())));
         var states = Small("States", () => OpenFolder(P("states", g.Number.ToString())));
         var cheats = Small("Cheats", () =>
@@ -145,14 +217,15 @@ class MainForm : Form
             if (!File.Exists(f)) { Directory.CreateDirectory(P("cheats")); File.WriteAllText(f, "; Cheats in Gateway / Action Replay format:\r\n;   [Name]\r\n;   XXXXXXXX YYYYYYYY\r\n"); }
             Process.Start(new ProcessStartInfo("notepad.exe", $"\"{f}\""));
         });
-        card.Controls.AddRange(new Control[] { art, dot, play, saves, states, cheats });
+        card.Controls.AddRange(new Control[] { art, dot, play, file, saves, states, cheats, setup });
         card.Resize += (_, _) =>
         {
             int w = card.Width, h = card.Height;
             art.SetBounds(22, 22, w - 44, h - 112);
             dot.Location = new Point(20, h - 86);
             play.Location = new Point(20, h - 64);
-            cheats.Location = new Point(w - 22 - 78, h - 56); states.Location = new Point(cheats.Left - 84, h - 56); saves.Location = new Point(states.Left - 84, h - 56);
+            cheats.Location = new Point(w - 22 - 66, h - 56); states.Location = new Point(cheats.Left - 72, h - 56); saves.Location = new Point(states.Left - 72, h - 56); file.Location = new Point(saves.Left - 72, h - 56);
+            setup.Location = new Point(w - 22 - 78, h - 90);
             art.Invalidate();
         };
         return card;
