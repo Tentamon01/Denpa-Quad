@@ -33,7 +33,7 @@ $warpsrc = ""; $warpdef = ""
 if (Test-Path runtime\warp.cpp) { $warpsrc = "runtime\warp.cpp"; $warpdef = "/DDENPA_DEV_WARP" }
 # Gradual decompilation (kept out of the repository): decomp\game<N>\*.cpp replace translated functions with hand-written C++.
 $decompsrc = ""
-if (Test-Path "decomp\game$Game") { $decompsrc = (Get-ChildItem "decomp\game$Game\*.cpp" | ForEach-Object { $_.FullName }) -join " " }
+if (Test-Path "decomp\oracle\game$Game") { $decompsrc = (Get-ChildItem "decomp\oracle\game$Game\*.cpp" | ForEach-Object { $_.FullName }) -join " " }
 $clrt = "cl /nologo /c $warpdef $rtopt /Zi /std:c++17 /EHsc /Iruntime /Fo$obj\ /Fd$obj\rt.pdb"
 cmd /c "`"$vc`" >nul 2>&1 && $cl $gen\dispatch.cpp && $clrt runtime\main.cpp runtime\pica_gl.cpp runtime\options.cpp runtime\cheats.cpp runtime\denpa_import.cpp runtime\override.cpp $warpsrc $decompsrc && link /nologo /DEBUG /out:$exe $obj\*.obj user32.lib gdi32.lib winmm.lib opengl32.lib dbghelp.lib comctl32.lib shell32.lib"
 exit $LASTEXITCODE
