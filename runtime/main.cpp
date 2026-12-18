@@ -1339,7 +1339,7 @@ static void ipc(const std::string& svcname, uint32_t handle) {
         if (id == 0x802) {                                         // Read(offset64, size, buffer)
             uint64_t off = a1 | ((uint64_t)a2 << 32);
             uint32_t n = file_read(off, a3, a5);
-            if (getenv("DENPA_TRACE_READ") && a3 >= 0x1000) printf("romfs read off %llx len %x -> %08x (%x)\n", (unsigned long long)off, a3, a5, n);
+            if (getenv("DENPA_TRACE_READ") && a3 >= (getenv("DENPA_TRACE_READ_ALL") ? 0u : 0x1000u)) printf("romfs read off %llx len %x -> %08x (%x)\n", (unsigned long long)off, a3, a5, n);
             reply({n, a4, a5}, 2); return;
         }
         if (id == 0x804) { reply({(uint32_t)romfs_size, (uint32_t)(romfs_size >> 32)}); return; }

@@ -1,4 +1,4 @@
-"""Disassemble guest code from an unpacked game: python tools/dis.py <game> <hex addr> [instructions] [--callers]
+"""Disassemble guest code from an unpacked game: python tools/guestdis.py <game> <hex addr> [instructions] [--callers]
 Reads extracted/<game>/code.bin (the game's own code; never committed). Needs capstone."""
 import sys, struct, capstone
 game, addr = sys.argv[1], int(sys.argv[2], 16)

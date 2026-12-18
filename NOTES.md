@@ -368,5 +368,11 @@ Stat model (user): stats depend on both body size and antenna, and each antenna 
 
 ## Gradual decompilation scaffolding (decomp/ is local only)
 - `runtime/override.h/.cpp`: `DECOMP(<guest address>, Name) { ...; DECOMP_RETURN; }` registers hand-written C++ that runs instead of the translated function. `DENPA_NO_OVERRIDE=1` turns all overrides off (A/B test),
-  `DENPA_OVERRIDE_STATS=1` prints call counts at exit. build.ps1 compiles `decomp\game<N>\*.cpp` when the folder exists. `tools/dis.py <game> <addr> [n] [--callers]` disassembles from `extracted\<game>\code.bin`.
+  `DENPA_OVERRIDE_STATS=1` prints call counts at exit. build.ps1 compiles `decomp\game<N>\*.cpp` when the folder exists. `tools/guestdis.py <game> <addr> [n] [--callers]` disassembles from `extracted\<game>\code.bin`.
 - The `decomp/` folder is gitignored because it contains game code. First function: `0x20d830` (frame rate test), 1317 calls in a battle run, frames pixel-identical to the translated code.
+
+### Game 1 resource packs (found for the standalone decompilation)
+- RomFS file `XXXXXXXX` (hex pack id): `u32 5, u32 id, u32 count`, then `count` x 28-byte entries (id, kind, stored size, file offset, compression, -1, unpacked size rounded up to 4).
+  Compression 1 = zip entry (stored/deflate), 6 = LZ77 (0x10/0x11), 2 = RLE, 3-4 Huffman, 5 LZ77, 7/8 buffered codecs (unused by game 1's data). Loader 0x209098, decode switch 0x208ed8.
+  The game opens the RomFS image as one file and parses RomFS level 3 itself (reads header 0x28, the four tables, then whole files by offset). `DENPA_TRACE_READ=1` (+`DENPA_TRACE_READ_ALL=1` for small reads) prints those reads.
+  `tools/dis.py` was renamed `tools/guestdis.py` (it shadowed Python's `dis` module and broke capstone).
