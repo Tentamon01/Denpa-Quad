@@ -22,3 +22,6 @@ cheats/
 *.pkl
 *.log
 shader_cache/
+
+# developer-only warp menu: not part of the repository or the releases
+runtime/warp.cpp

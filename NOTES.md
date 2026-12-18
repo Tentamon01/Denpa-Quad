@@ -294,7 +294,7 @@ Body size (user): smaller body = lower HP/Attack/Defense, higher Evade. Evade is
 Raw genome stat seeds of the four (from `build\genome.py`, field stats_1 / stats_2): Bill 7 / 9, Monroe 22 / 5, Junior 27 / 4, Chandler 29 / 4. These (and the body/size field) are what the game turns into the cards above; the formula is still to be read from the game code (the QR editor fields are raw dice values, not the final traits).
 Stat model (user): stats depend on both body size and antenna, and each antenna changes the stats differently. Example: a small body with a Heal (all) antenna has very low HP/Atk/Def but high AP and high Evade; no antenna = no AP and higher stats.
 
-## Area warp (game 1), `runtime/warp.cpp`
+## Area warp (game 1), `runtime/warp.cpp` (developer only: the file is gitignored and not in releases; build.ps1 compiles it only when present)
 - FlagData fields: 0x2d dungeon index, 0x2f map id (32-bit hash, 0 = outside), 0x30 entrance index, 0x31 resume flag, 0x33 8 flags cleared on a map change, 0x34/0x35 party positions/angles, 0x3f progress per dungeon (index - 1; 0 = never entered, 1 = entered, 3 = cleared), 0x55 word 1+ = "event seen" bits (getter `0x1dc524`, setter `0x1e62f8`).
 - Game routines: `0x1ca528(area, dungeon, map, entrance, [sp] flag)` enters a dungeon map, `0x292730(area, map, entrance)` changes map (0 = outside); `area` = `[0x2ef478] + 0x3fc`. Then `0x1df878(n)` stores the next scene at `0x2ef654` (3 = dungeon, 5 = Island Map); scenes take it with `0x1dc564` (-1 = none).
 - The dungeon scene only polls `0x1dc564` while an event runs, so when the player just walks the warp steps in at the `0x1d8834` call (return address `0x278834`) and continues at `0x2787fc`, the scene's own "take the next scene" step. Battles are another scene: the warp waits until they end.
@@ -347,7 +347,10 @@ Stat model (user): stats depend on both body size and antenna, and each antenna 
   function (0x104914) spins on `GetSystemTick` until the vblank counter at object+0x130 differs from the current one, so a frame takes two vblanks.
   The patch (`g_fps_loop_lr` in the SVC 0x28 handler) flips that stored counter as soon as the loop starts, so the next frame starts at the next vblank.
   Setting the byte to 60 instead was tried: it switches the engine to its 60 fps pipeline and stops controller polling in dungeons.
-  Known problem: only part of the logic uses the measured frame time. Dungeon walking and the battle intro/swirl run about 2x too fast, because
-  they advance by a fixed step per frame. To fix scene by scene (find the per-frame steps and scale them by the frame time, or run that
-  logic every second frame).
+  Speed fix: the engine also keeps a nominal frame time (float at object+0x114, 1/30 s with the 30 fps byte). Hero walking and the battle swirl advance by
+  speed x that value per logic frame, so with frames twice as often they ran 2x too fast. The same hook halves it to 1/60 (and puts it back when the
+  option is switched off). Verified: dungeon walk positions match the 30 fps run (mean image difference about 12 vs 48 without the fix); the battle
+  swirl and enemy entrance match in pace. Found with `DENPA_MEMDUMP=<vblanks>` (heap dumps to build\heap_<vb>.bin), `DENPA_VWATCH=<addr>` (report which
+  code block changes a guest word) and `DENPA_SKIP=<pcs>` (skip a guest function on odd vblanks). Still to check: attack animations, damage numbers, menus, cutscenes.
+- `runtime/warp.cpp` is developer only: gitignored, not in releases (build.ps1 compiles it only if the file exists; without it `warp.h` supplies empty stubs).
 

@@ -67,6 +67,8 @@ struct Thread {
 static std::vector<Thread*> threads;
 static Thread* cur;
 static int64_t now_ns = 0, next_vblank = 16666667;
+static uint32_t g_fps_obj = 0;
+static std::vector<uint32_t> g_skip_pcs; static uint32_t g_watch_addr = 0, g_watch_val = 0; static int g_watch_n = 0;
 static uint32_t g_fps_loop_lr = 0, g_fps_cmp_off = 0; static bool g_fps60 = false;   // per-game: where the game spins for its 30 fps target (set at start-up)
 static uint32_t vblanks = 0;
 static const uint32_t TLS_BASE = 0x1FF82000;
@@ -497,6 +499,7 @@ static void apply_graphics_now() {
     pica_gl_set_filter(filt); pica_gl_set_scale(scale);
     int fps = g_opt.fps60; if (const char* e = getenv("DENPA_FPS60")) fps = atoi(e);
     g_fps60 = fps != 0; g_gfx_pending = false;
+    if (!g_fps60 && g_fps_obj && page_committed[g_fps_obj >> 12] && LD32(g_fps_obj + 0x114) == 0x3c888889 && LD8(g_fps_obj + 0x11a) == 30) LD32(g_fps_obj + 0x114) = 0x3d088889;   // option switched off: back to 1/30
 }
 static void apply_graphics_options() { g_gfx_pending = true; }      // from the menu: applied by the emulation thread at the next vblank (it owns the GL context)
 static void display_update() {
@@ -1559,7 +1562,11 @@ bool svc(CPU& c, uint32_t imm) {
     };
     // 60 fps option. In battles and dungeons the game targets 30 fps: after each frame it spins on the system tick until the vblank
     // counter has moved on once more. The patch ends that spin early so the next frame starts at the very next vblank.
-    if (imm == 0x28 && g_fps60 && g_fps_loop_lr && r[14] == g_fps_loop_lr) LD32(r[4] + g_fps_cmp_off) ^= 1;
+    if (imm == 0x28 && g_fps60 && g_fps_loop_lr && r[14] == g_fps_loop_lr) {
+        LD32(r[4] + g_fps_cmp_off) ^= 1;
+        g_fps_obj = r[4];
+        if (LD32(r[4] + 0x114) == 0x3d088889) LD32(r[4] + 0x114) = 0x3c888889;   // the game's nominal frame time (hero walking, intros) 1/30 s -> 1/60 s
+    }
     now_ns += 2000;
     switch (imm) {
     case 0x01: {                                   // ControlMemory
@@ -1994,6 +2001,9 @@ static void clock_tick() {
 static void vblank() {
     vblanks++;
     if (g_gfx_pending && pica_gl_ready()) apply_graphics_now();
+    if (const char* md = getenv("DENPA_MEMDUMP")) {                  // testing: DENPA_MEMDUMP=<vblank>[,<vblank>...] writes the app heap to build\heap_<vblank>.bin
+        for (const char* q = md; *q; ) { unsigned v = (unsigned)strtoul(q, (char**)&q, 10); if (v == vblanks) { FILE* f = fopen(fmt("build\\heap_%u.bin", v).c_str(), "wb"); if (f) { static uint8_t zero[4096]; for (uint32_t pg = 0x08000; pg < 0x0C000; ++pg) fwrite(page_committed[pg] ? M + ((uint64_t)pg << 12) : zero, 1, 4096, f); fclose(f); } } if (*q == ',') ++q; else break; }
+    }
     clock_tick();
     denpa_import_tick(vblanks);
     warp_tick(vblanks);
@@ -2899,6 +2909,8 @@ int main(int argc, char** argv) {
     cur = main_t;
     DWORD start = GetTickCount();
     hook_init();
+    if (const char* e = getenv("DENPA_VWATCH")) g_watch_addr = strtoul(e, nullptr, 16);
+    if (const char* e = getenv("DENPA_SKIP")) for (const char* q = e; *q; ) { g_skip_pcs.push_back(strtoul(q, (char**)&q, 16)); if (*q == ',') ++q; else break; }
     if (getenv("DENPA_SAMPLE")) sampler_start();
     if (getenv("DENPA_AUTOPRESS_A")) auto_press_until = GetTickCount64() + 750;
     uint64_t dispatches = 0;
@@ -2947,6 +2959,7 @@ int main(int argc, char** argv) {
                 LARGE_INTEGER pt0; if (prof_on) QueryPerformanceCounter(&pt0);
                 uint32_t entry_pc = c.pc;
                 if (hook_pc) hook_check(c);
+                if (!g_skip_pcs.empty() && (vblanks & 1)) for (uint32_t f : g_skip_pcs) if (c.pc == f) { c.pc = c.r[14]; break; }   // DENPA_SKIP experiment
                 if (g_warp_active) warp_on_dispatch(c);
                 if (c.pc & 1) thumb(c);
                 else {
@@ -2958,6 +2971,7 @@ int main(int argc, char** argv) {
                     LARGE_INTEGER pt1; QueryPerformanceCounter(&pt1);
                     auto& e = prof_chunks[entry_pc >> 8]; e.first += pt1.QuadPart - pt0.QuadPart; e.second++;
                 }
+                if (g_watch_addr && page_committed[g_watch_addr >> 12]) { uint32_t nv = LD32(g_watch_addr); if (nv != g_watch_val) { if (g_watch_n++ < 40) printf("[watch v%u] %08x: %08x -> %08x (%f -> %f) chunk entry %08x thread %u pc-after %08x lr %08x r8 %08x [r8+10] %08x\n", vblanks, g_watch_addr, g_watch_val, nv, *(float*)&g_watch_val, *(float*)&nv, entry_pc, c.id, c.pc, c.r[14], c.r[8], page_committed[c.r[8] >> 12] ? LD32(c.r[8] + 0x10) : 0); g_watch_val = nv; } }
                 now_ns += 50;
                 if (svc_serial != serial_before || cur->done || cur->waiting || !host_running || now_ns >= next_vblank || now_ns >= next_dsp_tick) break;
                 ++dispatches;

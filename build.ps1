@@ -28,6 +28,9 @@ for ($i = 0; $i -lt $stale.Count; $i += 64) {
 $exe = if ($Fast) { "build\denpa$Game-fast.exe" } else { "build\denpa$Game.exe" }
 # The hand-written runtime is small and hot: optimise for speed and keep symbols (for DENPA_SAMPLE profiling).
 $rtopt = if ($Fast) { "/Od /Ob0" } else { "/O2" }
-$clrt = "cl /nologo /c $rtopt /Zi /std:c++17 /EHsc /Iruntime /Fo$obj\ /Fd$obj\rt.pdb"
-cmd /c "`"$vc`" >nul 2>&1 && $cl $gen\dispatch.cpp && $clrt runtime\main.cpp runtime\pica_gl.cpp runtime\options.cpp runtime\cheats.cpp runtime\denpa_import.cpp runtime\warp.cpp && link /nologo /DEBUG /out:$exe $obj\*.obj user32.lib gdi32.lib winmm.lib opengl32.lib dbghelp.lib comctl32.lib shell32.lib"
+# Developer-only warp menu: compiled only when runtime\warp.cpp exists (it is not in the repository or the releases).
+$warpsrc = ""; $warpdef = ""
+if (Test-Path runtime\warp.cpp) { $warpsrc = "runtime\warp.cpp"; $warpdef = "/DDENPA_DEV_WARP" }
+$clrt = "cl /nologo /c $warpdef $rtopt /Zi /std:c++17 /EHsc /Iruntime /Fo$obj\ /Fd$obj\rt.pdb"
+cmd /c "`"$vc`" >nul 2>&1 && $cl $gen\dispatch.cpp && $clrt runtime\main.cpp runtime\pica_gl.cpp runtime\options.cpp runtime\cheats.cpp runtime\denpa_import.cpp $warpsrc && link /nologo /DEBUG /out:$exe $obj\*.obj user32.lib gdi32.lib winmm.lib opengl32.lib dbghelp.lib comctl32.lib shell32.lib"
 exit $LASTEXITCODE
