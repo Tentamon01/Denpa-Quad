@@ -267,3 +267,11 @@ Stats (HP, attack, ...) are derived by the game; party current HP/AP are fields 
   preview draws three hood families (round, teardrop tip, knob) instead.
 - Debug: DENPA_UVLOG=1 logs, per draw sampling a 512x512 ETC1A4 texture, each quad's screen box and atlas box
   (=2 adds every vertex); "VB <n>" lines mark frames.
+
+## Games 2 and 3: translated, resources unpacked (parts catalogue status)
+- `python translator\lift.py 2 build\gen2` and `... 3 build\gen3` both translate (911 / 1060 chunks). Not built or run yet.
+- Game 2 RomFS containers are the same version-5 format as game 1 (`tools\unpack1.py`, `tools\scan1.py`). Denpa Man models are CGFX:
+  69 `hum_head_*`, 114 `antenna_*`, ~200 `hum_base` patterns, 1 `hum_body` (+ `hum_N_face` atlas), unlike game 1's 5 bodies.
+- Game 3 RomFS containers are **version 7**: header (ver=7, id, count), then `count` entries of 28 bytes
+  `hash, type, size, offset, 6, 1, x`; each blob is LZ10/LZ11, mostly **BCH** (not CGFX) models/textures (`tools\unpack3.py`).
+  Denpa Man parts found: `hum_head_*` (167 refs), `antenna_*` (221), `hum_base` patterns, `hum_N_face_*`, `*_body`. Needs a BCH reader.
