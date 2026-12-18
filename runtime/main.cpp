@@ -181,6 +181,7 @@ static uint64_t prof_ticks[12], prof_calls[12];
 static const char* const prof_names[12] = {"guest code", "gpu draw", "gpu flush/readback", "gpu memfill", "vblank/present", "dsp", "gx queue (total)", "display transfer",
     "gx cmd list (total)", "gx dma copy", "gx memory fill", "gx texture copy"};
 static const bool prof_on = getenv("DENPA_PROFILE") != nullptr;
+static std::set<uint32_t> prof_entries; static bool prof_entries_on = getenv("DENPA_ENTRIES_FILE") != nullptr;   // distinct block entry addresses (DENPA_ENTRIES_FILE=<path> dumps them at exit)
 static std::map<uint32_t, std::pair<uint64_t, uint64_t>> prof_chunks;   // code address >> 8 -> (ticks, calls)
 struct ProfScope {
     int k; LARGE_INTEGER t0;
@@ -189,6 +190,8 @@ struct ProfScope {
 };
 static void frame_stats_report();
 static void report() {
+    if (getenv("DENPA_COUNT_PAGES")) { unsigned n = 0; for (unsigned p = 0; p < (1u << 20); ++p) n += page_committed[p]; printf("committed pages: %u (%u MB)\n", n, n / 256); }
+    if (prof_entries_on) { if (FILE* f = fopen(getenv("DENPA_ENTRIES_FILE"), "w")) { for (uint32_t a : prof_entries) fprintf(f, "%08x\n", a); fclose(f); } }
     printf("\n--- stopped at emulated %.3fs, %u vblanks, %zu threads ---\n", now_ns / 1e9, vblanks, threads.size());
     sampler_report();
     frame_stats_report();
@@ -2015,7 +2018,7 @@ static void vblank() {
     denpa_import_tick(vblanks);
     warp_tick(vblanks);
     { static bool uvlog = getenv("DENPA_UVLOG") != nullptr; if (uvlog) printf("VB %u\n", vblanks); }
-    if (const char* pf = getenv("DENPA_PROFILE_FROM")) if (vblanks == (unsigned)atoi(pf)) { memset(prof_ticks, 0, sizeof prof_ticks); memset(prof_calls, 0, sizeof prof_calls); prof_chunks.clear(); pica_gl_prof_reset(); }
+    if (const char* pf = getenv("DENPA_PROFILE_FROM")) if (vblanks == (unsigned)atoi(pf)) { memset(prof_ticks, 0, sizeof prof_ticks); memset(prof_calls, 0, sizeof prof_calls); prof_chunks.clear(); prof_entries.clear(); pica_gl_prof_reset(); }
     cam_tick();
     if (const char* wr = getenv("DENPA_WATCH_READ")) {
         static const unsigned from = getenv("DENPA_WATCH_FROM") ? (unsigned)atoi(getenv("DENPA_WATCH_FROM")) : 31;
@@ -2678,6 +2681,71 @@ static void hook_check(CPU& c) {
     }
 }
 
+uint32_t guest_call(uint32_t addr, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, float f0) {
+    CPU& c = *g_ov_cpu; const CPU saved = c; const uint32_t SENTINEL = 0xFFFF0000u;
+    c.r[0] = a0; c.r[1] = a1; c.r[2] = a2; c.r[3] = a3; c.s.f[0] = f0; c.r[14] = SENTINEL; c.pc = addr;
+    for (uint64_t guard = 0; c.pc != SENTINEL; ++guard) {
+        if (guard > 400000000ull) { printf("guest_call %08x did not return\n", addr); fflush(stdout); break; }
+        if (g_override_count && override_run(c)) {}
+        else if (c.pc & 1) thumb(c);
+        else { uint32_t ci = (c.pc - TEXT_BASE) / CHUNK_BYTES; if (c.pc < TEXT_BASE || ci >= TEXT_CHUNKS) bad_pc(c); CHUNKS[ci](c); }
+        now_ns += 50;
+    }
+    const uint32_t ret = c.r[0]; c = saved; return ret;
+}
+
+// ---- shadow verification of overrides (DENPA_SHADOW=1) ---------------------------------------------------------------------------
+// For each call of a decompiled function: snapshot all committed memory, run the override, record what it wrote, restore, run the ORIGINAL translated code
+// from the same state, and compare return value, callee-saved registers and every byte written. Timing-independent, so it proves the function exactly.
+// DENPA_SHADOW_EVERY=<n> checks every n-th call only (default 1), DENPA_SHADOW_MAX=<n> stops checking a function after n mismatches reports.
+bool shadow_enabled() { static const bool on = getenv("DENPA_SHADOW") != nullptr; return on; }
+struct ShadowStat { unsigned long long calls = 0, checked = 0, mem_bad = 0, reg_bad = 0, r0_bad = 0; };
+static std::map<std::string, ShadowStat> g_shadow_stats;
+static std::vector<uint32_t> shadow_pages() { std::vector<uint32_t> v; for (uint32_t p = 0; p < (1u << 20); ++p) if (page_committed[p]) v.push_back(p); return v; }
+static void shadow_snapshot(const std::vector<uint32_t>& pages, std::vector<uint8_t>& out) { out.resize(pages.size() * 4096); for (size_t i = 0; i < pages.size(); ++i) memcpy(&out[i * 4096], M + ((uint64_t)pages[i] << 12), 4096); }
+static void shadow_restore(const std::vector<uint32_t>& pages, const std::vector<uint8_t>& in) { for (size_t i = 0; i < pages.size(); ++i) memcpy(M + ((uint64_t)pages[i] << 12), &in[i * 4096], 4096); }
+static void shadow_diff(const std::vector<uint32_t>& pages, const std::vector<uint8_t>& base, std::map<uint32_t, uint8_t>& out) {
+    for (size_t i = 0; i < pages.size(); ++i) {
+        const uint8_t* a = &base[i * 4096]; const uint8_t* b = M + ((uint64_t)pages[i] << 12);
+        if (memcmp(a, b, 4096) == 0) continue;
+        for (uint32_t k = 0; k < 4096; ++k) if (a[k] != b[k]) out[(pages[i] << 12) + k] = b[k];
+    }
+}
+void shadow_run(CPU& c, OverrideFn fn, const char* name, uint32_t addr) {
+    static const unsigned every = getenv("DENPA_SHADOW_EVERY") ? (unsigned)atoi(getenv("DENPA_SHADOW_EVERY")) : 1;
+    static const unsigned maxrep = getenv("DENPA_SHADOW_MAX") ? (unsigned)atoi(getenv("DENPA_SHADOW_MAX")) : 5;
+    ShadowStat& st = g_shadow_stats[name]; ++st.calls;
+    if (every > 1 && (st.calls % every)) { fn(c); return; }
+    ++st.checked;
+    const CPU c0 = c; const std::vector<uint32_t> pages = shadow_pages(); std::vector<uint8_t> base; shadow_snapshot(pages, base);
+    fn(c); const CPU c1 = c; std::map<uint32_t, uint8_t> w1; shadow_diff(pages, base, w1);
+    shadow_restore(pages, base); c = c0;
+    // run the original translated code to its return
+    const uint32_t SENT = 0xFFFF0000u; c.r[14] = SENT; g_ov_skip_once = addr;
+    for (uint64_t guard = 0; c.pc != SENT; ++guard) {
+        if (guard > 400000000ull) { printf("shadow: %s original did not return\n", name); break; }
+        if (g_override_count && override_run(c)) {}
+        else if (c.pc & 1) thumb(c);
+        else { uint32_t ci = (c.pc - TEXT_BASE) / CHUNK_BYTES; if (c.pc < TEXT_BASE || ci >= TEXT_CHUNKS) bad_pc(c); CHUNKS[ci](c); }
+        now_ns += 50;
+    }
+    const CPU c2 = c; std::map<uint32_t, uint8_t> w2; shadow_diff(pages, base, w2);
+    // the stack below the caller's sp is dead scratch space (the original pushes there, a C++ function does not): ignore it
+    for (auto* w : {&w1, &w2}) for (auto it = w->begin(); it != w->end(); ) { if (it->first < c0.r[13] && it->first + 0x20000 >= c0.r[13]) it = w->erase(it); else ++it; }
+    // compare
+    bool mem_ok = (w1 == w2), reg_ok = true;
+    for (int r = 4; r <= 11; ++r) if (c1.r[r] != c2.r[r]) reg_ok = false;
+    if (c1.r[13] != c2.r[13]) reg_ok = false;
+    if (!mem_ok) { ++st.mem_bad; if (st.mem_bad <= maxrep) { printf("SHADOW MISMATCH %s call %llu (memory):\n", name, st.calls); int n = 0;
+        for (auto& kv : w2) { auto it = w1.find(kv.first); if (it == w1.end() || it->second != kv.second) { if (n++ < 6) printf("   %08x original wrote %02x, override %s%02x\n", kv.first, kv.second, it == w1.end() ? "left " : "wrote ", it == w1.end() ? M[kv.first] : it->second); } }
+        for (auto& kv : w1) if (!w2.count(kv.first) && n++ < 6) printf("   %08x override wrote %02x, original did not write\n", kv.first, kv.second);
+        fflush(stdout); } }
+    if (!reg_ok) { ++st.reg_bad; if (st.reg_bad <= maxrep) { printf("SHADOW MISMATCH %s call %llu (callee-saved registers):", name, st.calls); for (int r = 4; r <= 13; ++r) if (c1.r[r] != c2.r[r]) printf(" r%d override %08x original %08x;", r, c1.r[r], c2.r[r]); printf("\n"); fflush(stdout); } }
+    if (c1.r[0] != c2.r[0]) { ++st.r0_bad; if (st.r0_bad <= maxrep) { printf("shadow note %s call %llu: r0 override %08x original %08x (a void function leaves r0 undefined)\n", name, st.calls, c1.r[0], c2.r[0]); fflush(stdout); } }
+    c.pc = c0.r[14]; c.r[14] = c0.r[14];      // continue as if the function returned normally (memory and registers are the original's)
+}
+static struct ShadowReport { ~ShadowReport() { for (auto& kv : g_shadow_stats) printf("shadow %-28s %llu calls, %llu checked, %llu memory mismatches, %llu register mismatches, %llu r0 differences\n", kv.first.c_str(), kv.second.calls, kv.second.checked, kv.second.mem_bad, kv.second.reg_bad, kv.second.r0_bad); } } g_shadow_report;
+
 static LONG WINAPI crash(EXCEPTION_POINTERS* e) {
     if (e->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && cur) {
         uint8_t* a = (uint8_t*)e->ExceptionRecord->ExceptionInformation[1];
@@ -2978,9 +3046,10 @@ int main(int argc, char** argv) {
                     if (c.pc < TEXT_BASE || ci >= TEXT_CHUNKS) bad_pc(c);
                     CHUNKS[ci](c);
                 }
-                if (prof_on) {                       // per-chunk guest profile, bucketed by 256-byte code blocks
+                if (prof_on || prof_entries_on) {    // per-chunk guest profile, bucketed by 256-byte code blocks
                     LARGE_INTEGER pt1; QueryPerformanceCounter(&pt1);
                     auto& e = prof_chunks[entry_pc >> 8]; e.first += pt1.QuadPart - pt0.QuadPart; e.second++;
+                    if (prof_entries_on) prof_entries.insert(entry_pc);
                 }
                 if (g_watch_addr && page_committed[g_watch_addr >> 12]) { uint32_t nv = LD32(g_watch_addr); if (nv != g_watch_val) { if (g_watch_n++ < 40) printf("[watch v%u] %08x: %08x -> %08x (%f -> %f) chunk entry %08x thread %u pc-after %08x lr %08x r8 %08x [r8+10] %08x\n", vblanks, g_watch_addr, g_watch_val, nv, *(float*)&g_watch_val, *(float*)&nv, entry_pc, c.id, c.pc, c.r[14], c.r[8], page_committed[c.r[8] >> 12] ? LD32(c.r[8] + 0x10) : 0); g_watch_val = nv; } }
                 now_ns += 50;

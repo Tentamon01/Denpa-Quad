@@ -6,6 +6,12 @@ typedef void (*OverrideFn)(CPU&);
 void override_register(uint32_t pc, OverrideFn fn, const char* name);
 bool override_run(CPU& c);                 // runs the override for c.pc if there is one (and DENPA_NO_OVERRIDE is not set)
 extern unsigned g_override_count;
+extern uint32_t g_ov_skip_once;            // run the translated code (not the override) the next time this address is dispatched
+bool shadow_enabled();
+void shadow_run(CPU& c, OverrideFn fn, const char* name, uint32_t addr);   // DENPA_SHADOW=1: run override and original from the same state and compare
+extern CPU* g_ov_cpu;                      // the CPU an override is running on
+// Run translated guest code from inside an override and return r0 (for callees not decompiled yet). Do not use for code that blocks or waits.
+uint32_t guest_call(uint32_t addr, uint32_t a0 = 0, uint32_t a1 = 0, uint32_t a2 = 0, uint32_t a3 = 0, float f0 = 0.0f);   // f0 goes in s0 (hard-float calling convention)
 // DECOMP(0x20d830, FrameRateIs60) { ... DECOMP_RETURN; }  : the function body gets the CPU state: arguments in c.r[0..3], result in c.r[0]
 #define DECOMP(addr, name) static void name(CPU& c); \
     static struct name##_registrar { name##_registrar() { override_register(addr, name, #name); } } name##_instance; \

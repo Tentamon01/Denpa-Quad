@@ -9,4 +9,11 @@ if '--callers' in sys.argv:                                  # every bl/b that t
     for i in md.disasm(d, base):
         if i.mnemonic.startswith(('bl', 'b')) and i.op_str == f'#0x{addr:x}': print(f'{i.address:08x} {i.mnemonic} {i.op_str}')
     sys.exit()
-for i in md.disasm(d[addr - base: addr - base + 4 * n], addr): print(f'{i.address:08x} {i.mnemonic} {i.op_str}')
+import re
+def note(i):                                            # resolve pc-relative literal loads: ldr rX, [pc, #imm]  ->  the word stored there
+    m = re.match(r'(r\d+|sb|sl|fp|ip), \[pc, #(-?0x[0-9a-f]+)\]$', i.op_str)
+    if i.mnemonic.startswith('ldr') and m:
+        a = i.address + 8 + int(m.group(2), 16)
+        if 0 <= a - base <= len(d) - 4: return f'   ; [{a:08x}] = {struct.unpack_from("<I", d, a - base)[0]:#x}'
+    return ''
+for i in md.disasm(d[addr - base: addr - base + 4 * n], addr): print(f'{i.address:08x} {i.mnemonic} {i.op_str}{note(i)}')
