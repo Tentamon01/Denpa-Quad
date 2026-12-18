@@ -275,3 +275,9 @@ Stats (HP, attack, ...) are derived by the game; party current HP/AP are fields 
 - Game 3 RomFS containers are **version 7**: header (ver=7, id, count), then `count` entries of 28 bytes
   `hash, type, size, offset, 6, 1, x`; each blob is LZ10/LZ11, mostly **BCH** (not CGFX) models/textures (`tools\unpack3.py`).
   Denpa Man parts found: `hum_head_*` (167 refs), `antenna_*` (221), `hum_base` patterns, `hum_N_face_*`, `*_body`. Needs a BCH reader.
+
+## Areas of game 1 (for a warp menu)
+- The game is menu driven: the **Island Map** (bottom screen) picks Antenna Tower (catching), Spirit Shrine (retrieve lost Denpa Men), Digitoll Cave (the dungeon: floors "B<n>F", random maps, battles) and the Denpa Men House. D-pad moves the selection, A enters. Each already reachable by scripted input (verified from the house state).
+- Digitoll Cave: START asks "save and suspend?" and writes the dungeon state into `savedata.bin` (changed bytes cluster at file offsets 0x13cb9..0x16e7f); resuming restores it. The current-floor value is not identified yet (needs one state on B1F and one on B2F to diff).
+- `FloorThread` (string at code offset 0x86d9c) is the dungeon's thread.
+- Save states used to store absolute save paths (`saves/<n>/...`): loading one with `DENPA_SAVE_ROOT` set wrote to the player's real save. `remap_save_path()` now redirects them to the current save root.

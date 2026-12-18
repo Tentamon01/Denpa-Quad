@@ -2317,6 +2317,13 @@ struct StateReader {
     std::string str() { uint32_t n = get<uint32_t>(); if ((size_t)(end - p) < n) { bad = true; return {}; } std::string s((const char*)p, n); p += n; return s; }
 };
 static const uint32_t STATE_MAGIC = 0x54534E44 /*"DNST"*/, STATE_VERSION = 1;
+// A state records the save folder it was made with (e.g. saves/1). Redirect that to the current save folder, so a run with
+// DENPA_SAVE_ROOT never touches the player's real saves.
+static std::string remap_save_path(const std::string& p) {
+    std::string old = "saves/" + state_game;
+    if (save_root != old && p.compare(0, old.size(), old) == 0) return save_root + p.substr(old.size());
+    return p;
+}
 static std::string state_path(int slot) { const char* d = getenv("DENPA_STATE_DIR"); return (d ? std::string(d) : "states/" + state_game) + "/slot" + std::to_string(slot) + ".state"; }
 static void put_buf(StateWriter& w, const DspBuf& b) { w.pod(b); }
 
@@ -2469,7 +2476,7 @@ static bool state_load(int slot) {
     uint32_t np = r.get<uint32_t>();
     for (uint32_t i = 0; i < np && !r.bad; ++i) { AptParam pr; r.pod(pr.sender); r.pod(pr.signal); pr.buf.resize(r.get<uint32_t>()); r.raw(pr.buf.data(), pr.buf.size()); params.push_back(pr); }
     archives.clear(); uint32_t na = r.get<uint32_t>();
-    for (uint32_t i = 0; i < na && !r.bad; ++i) { uint32_t h = r.get<uint32_t>(); archives[h] = r.str(); }
+    for (uint32_t i = 0; i < na && !r.bad; ++i) { uint32_t h = r.get<uint32_t>(); archives[h] = remap_save_path(r.str()); }
     selfncch_archives.clear(); uint32_t ns = r.get<uint32_t>(); for (uint32_t i = 0; i < ns && !r.bad; ++i) selfncch_archives.insert(r.get<uint32_t>());
     r.pod(next_archive);
     for (auto& kv : host_file_info) fclose(kv.first);
@@ -2477,7 +2484,7 @@ static bool state_load(int slot) {
     std::map<std::string, FILE*> reopened;
     uint32_t nf = r.get<uint32_t>();
     for (uint32_t i = 0; i < nf && !r.bad; ++i) {
-        uint32_t h = r.get<uint32_t>(); std::string path = r.str(); bool wr = r.get<uint8_t>() != 0;
+        uint32_t h = r.get<uint32_t>(); std::string path = remap_save_path(r.str()); bool wr = r.get<uint8_t>() != 0;
         if (path.empty()) continue;
         FILE*& f2 = reopened[path];
         if (!f2) { f2 = fopen(path.c_str(), wr ? "r+b" : "rb"); if (!f2 && wr) f2 = fopen(path.c_str(), "w+b"); if (f2) host_file_info[f2] = {path, wr}; }
