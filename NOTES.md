@@ -314,3 +314,19 @@ Stat model (user): stats depend on both body size and antenna, and each antenna 
   DENPA_AUDIO_LAG=1), and a 40 ms queue ran dry, which crackles. The cushion now starts at 8 slots and grows by half after every
   real dry spell (up to 30 slots, 147 ms). State loads and the first start do not count. DENPA_AUDIO_LOG=1 prints each refill.
 - The real fix is speed: vertex shading is the biggest cost in battles (about 15 s of a 60 s test).
+
+## Vertex shaders on the GPU (game 1)
+- Each PICA vertex shader program is translated to GLSL (`VsGen` in pica_gl.cpp) and runs as a real GL vertex shader; the CPU
+  interpreter is only the fallback (geometry shader draws, tracing, DENPA_UVLOG, DENPA_CPU_VS=1, programs the translator rejects).
+  Result: vertex shading went from 7-12 s to about 1.5 s of a 26 s run; frames in Windy Forest / battles average 10 ms unthrottled
+  (was 17-21 ms), and the CPU and GPU paths give pixel-identical battle frames.
+- Translation rules: structured flow only (IF, LOOP, CALL, forward JMP; a jump past the end of a range ends the range). END inside a
+  called function, backward jumps and EMIT/SETEMIT are rejected. Multiplies are plain (`DENPA_EXACT_MUL=1` restores 0 * inf = 0).
+- Attributes are uploaded per unique vertex, packed, with attribute slot k = shader input register k, so the GLSL does not depend
+  on the draw's attribute wiring. Programs are shared by the hash of the generated source: Windy Forest needs 5 programs, not 37.
+- Compile cost was the cause of the stalls when entering a room (a big skinning program takes 0.1-3 s to compile): the driver
+  compiles in the background (GL_KHR_parallel_shader_compile; draws use the CPU path until a program is ready) and linked binaries
+  are cached in `shader_cache\` (ignored by git, tied to the GPU/driver and fragment shader). DENPA_NO_SHADER_CACHE=1 and
+  DENPA_NO_PARALLEL_COMPILE=1 turn those off. DENPA_VS_DUMP=1 prints the generated GLSL.
+- Diagnostics: DENPA_PROFILE=1 prints "SLOW DRAW" lines (draws over 40 ms, split into shading / textures / submit) and the
+  GPU/CPU vertex split.

@@ -3,6 +3,7 @@
 #define _CRT_SECURE_NO_WARNINGS
 #define NOMINMAX
 #include <windows.h>
+#include <intrin.h>
 #include <GL/gl.h>
 #include <cstdio>
 #include <cstdlib>
@@ -14,6 +15,7 @@
 #include <string>
 #include <algorithm>
 #include <array>
+#include <set>
 #include "pica_gl.h"
 
 // ------------------------------------------------------------------ GL loader
@@ -25,7 +27,7 @@
     X(PFNGLUNIFORM1IPROC, glUniform1i) X(PFNGLUNIFORM1FPROC, glUniform1f) X(PFNGLUNIFORM1IVPROC, glUniform1iv) X(PFNGLUNIFORM4FVPROC, glUniform4fv) X(PFNGLUNIFORM4FPROC, glUniform4f) \
     X(PFNGLGENBUFFERSPROC, glGenBuffers) X(PFNGLBINDBUFFERPROC, glBindBuffer) X(PFNGLBUFFERDATAPROC, glBufferData) \
     X(PFNGLGENVERTEXARRAYSPROC, glGenVertexArrays) X(PFNGLBINDVERTEXARRAYPROC, glBindVertexArray) \
-    X(PFNGLENABLEVERTEXATTRIBARRAYPROC, glEnableVertexAttribArray) X(PFNGLVERTEXATTRIBPOINTERPROC, glVertexAttribPointer) \
+    X(PFNGLENABLEVERTEXATTRIBARRAYPROC, glEnableVertexAttribArray) X(PFNGLDISABLEVERTEXATTRIBARRAYPROC, glDisableVertexAttribArray) X(PFNGLVERTEXATTRIBPOINTERPROC, glVertexAttribPointer) \
     X(PFNGLGENFRAMEBUFFERSPROC, glGenFramebuffers) X(PFNGLBINDFRAMEBUFFERPROC, glBindFramebuffer) \
     X(PFNGLFRAMEBUFFERTEXTURE2DPROC, glFramebufferTexture2D) X(PFNGLFRAMEBUFFERRENDERBUFFERPROC, glFramebufferRenderbuffer) \
     X(PFNGLGENRENDERBUFFERSPROC, glGenRenderbuffers) X(PFNGLBINDRENDERBUFFERPROC, glBindRenderbuffer) \
@@ -34,6 +36,15 @@
     X(PFNGLBLENDEQUATIONSEPARATEPROC, glBlendEquationSeparate) X(PFNGLBLENDCOLORPROC, glBlendColor) \
     X(PFNGLDELETEFRAMEBUFFERSPROC, glDeleteFramebuffers) X(PFNGLDELETERENDERBUFFERSPROC, glDeleteRenderbuffers)
 #include "glext_min.h"
+typedef void(APIENTRY* PFNGLDISABLEVERTEXATTRIBARRAYPROC)(GLuint);
+typedef void(APIENTRY* PFNGLGETPROGRAMBINARYPROC)(GLuint, GLsizei, GLsizei*, GLenum*, void*);
+typedef void(APIENTRY* PFNGLPROGRAMBINARYPROC)(GLuint, GLenum, const void*, GLsizei);
+typedef void(APIENTRY* PFNGLPROGRAMPARAMETERIPROC)(GLuint, GLenum, GLint);
+static PFNGLGETPROGRAMBINARYPROC p_glGetProgramBinary; static PFNGLPROGRAMBINARYPROC p_glProgramBinary; static PFNGLPROGRAMPARAMETERIPROC p_glProgramParameteri;
+static uint64_t g_cache_salt = 0;                  // hash of the fragment shader source + GPU/driver strings: binaries from other setups are ignored
+#ifndef GL_ELEMENT_ARRAY_BUFFER
+#define GL_ELEMENT_ARRAY_BUFFER 0x8893
+#endif
 #define X(T, N) static T N;
 GLAPI_LIST(X)
 #undef X
@@ -48,6 +59,7 @@ GLAPI_LIST(X)
 #endif
 
 static bool g_ready = false;
+static GLuint g_fs_shader = 0, cur_prog = 0;
 static HWND g_hwnd; static HDC g_dc; static HGLRC g_rc;
 
 // ------------------------------------------------------------------ helpers
@@ -212,6 +224,246 @@ struct Vm {
     }
 };
 
+
+// ------------------------------------------------------------------ vertex shaders on the GPU
+// The PICA vertex shader program is translated to GLSL once (per distinct program) and runs as a normal GL vertex shader.
+// Anything the translator cannot express (END inside a called function, odd jumps, ...) falls back to the CPU interpreter.
+static const bool g_exact_mul = getenv("DENPA_EXACT_MUL") != nullptr;   // keep the PICA rule 0 * inf = 0 (slower to compile)
+struct VsGen {
+    const uint32_t* code; const uint32_t* swz;
+    bool fail = false, in_fn = false; int why = 0; int loop_depth = 0, uid = 0;
+    std::string defs; std::set<uint32_t> done, active;
+    static std::string num(unsigned v) { return std::to_string(v); }
+    std::string src(unsigned id, unsigned idx) {
+        if (id < 16) return "vin[" + num(id) + "]";
+        if (id < 32) return "rt[" + num(id - 16) + "]";
+        unsigned reg = id - 32;
+        if (idx == 0) return reg >= 96 ? "vec4(0.0,0.0,0.0,1.0)" : "fu[" + num(reg) + "]";
+        return "fuo(" + num(reg) + "," + (idx == 1 ? "a0" : idx == 2 ? "a1" : "aL") + ")";
+    }
+    std::string operand(unsigned id, unsigned idx, uint32_t sel, bool neg) {
+        std::string s; for (int c = 0; c < 4; ++c) s += "xyzw"[(sel >> ((3 - c) * 2)) & 3];
+        return std::string(neg ? "(-(" : "((") + src(id, idx) + ")." + s + ")";
+    }
+    std::string wr(unsigned dest, unsigned mask, const char* r) {
+        std::string d = dest < 16 ? "vo[" + num(dest) + "]" : "rt[" + num((dest - 16) & 15) + "]";
+        if (mask == 15) return d + " = " + r + ";\n";
+        std::string t; for (int c = 0; c < 4; ++c) if (mask & (8 >> c)) t += d + "." + "xyzw"[c] + " = " + r + "." + "xyzw"[c] + "; ";
+        return t + "\n";
+    }
+    std::string cond(uint32_t ins) {
+        unsigned op = (ins >> 22) & 3; bool refy = (ins >> 24) & 1, refx = (ins >> 25) & 1;
+        std::string rx = std::string("(cx == ") + (refx ? "true" : "false") + ")", ry = std::string("(cy == ") + (refy ? "true" : "false") + ")";
+        switch (op) { case 0: return "(" + rx + " || " + ry + ")"; case 1: return "(" + rx + " && " + ry + ")"; case 2: return rx; default: return ry; }
+    }
+    std::string ubit(uint32_t ins) { return "(((bu >> " + num((ins >> 22) & 15) + ") & 1) != 0)"; }
+    std::string mad(uint32_t ins) {
+        unsigned op = ins >> 26; bool inv = op < 0x38;
+        uint32_t desc = swz[ins & 0x1F];
+        unsigned src3id = inv ? ((ins >> 5) & 0x7F) : ((ins >> 5) & 0x1F);
+        unsigned src2id = inv ? ((ins >> 12) & 0x1F) : ((ins >> 10) & 0x7F);
+        unsigned src1id = (ins >> 17) & 0x1F, idx = (ins >> 22) & 3, dest = (ins >> 24) & 0x1F;
+        std::string a = operand(src1id, 0, (desc >> 5) & 255, (desc >> 4) & 1);
+        std::string b = operand(src2id, inv ? 0 : idx, (desc >> 14) & 255, (desc >> 13) & 1);
+        std::string c = operand(src3id, inv ? idx : 0, (desc >> 23) & 255, (desc >> 22) & 1);
+        return "{ vec4 _r = mz4(" + a + ", " + b + ") + " + c + "; " + wr(dest, desc & 15, "_r") + "}\n";
+    }
+    std::string basic(uint32_t ins) {
+        unsigned op = ins >> 26; bool inv = op >= 0x18 && op <= 0x1B;
+        uint32_t desc = swz[ins & 0x7F];
+        unsigned s1 = inv ? ((ins >> 14) & 0x1F) : ((ins >> 12) & 0x7F), s2 = inv ? ((ins >> 7) & 0x7F) : ((ins >> 7) & 0x1F);
+        unsigned idx = (ins >> 19) & 3, dest = (ins >> 21) & 0x1F, mask = desc & 15;
+        std::string head = "{ vec4 _a = " + operand(s1, inv ? 0 : idx, (desc >> 5) & 255, (desc >> 4) & 1) + "; vec4 _b = " +
+                           operand(s2, inv ? idx : 0, (desc >> 14) & 255, (desc >> 13) & 1) + "; ";
+        std::string r;
+        switch (op) {
+        case 0x00: r = "_a + _b"; break;
+        case 0x01: r = "vec4(dp3m(_a, _b))"; break;
+        case 0x02: r = g_exact_mul ? "vec4(dp3m(_a, _b) + mz(_a.w, _b.w))" : "vec4(dot(_a, _b))"; break;
+        case 0x03: case 0x18: r = "vec4(dp3m(_a, _b) + _b.w)"; break;
+        case 0x04: case 0x19: r = "vec4(1.0, mz(_a.y, _b.y), _a.z, _b.w)"; break;
+        case 0x05: r = "vec4(exp2(_a.x))"; break;
+        case 0x06: r = "vec4(log2(_a.x))"; break;
+        case 0x08: r = "mz4(_a, _b)"; break;
+        case 0x09: case 0x1A: r = "vec4(greaterThanEqual(_a, _b))"; break;
+        case 0x0A: case 0x1B: r = "vec4(lessThan(_a, _b))"; break;
+        case 0x0B: r = "floor(_a)"; break;
+        case 0x0C: r = "mix(_b, _a, greaterThan(_a, _b))"; break;
+        case 0x0D: r = "mix(_b, _a, lessThan(_a, _b))"; break;
+        case 0x0E: r = "vec4(1.0 / _a.x)"; break;
+        case 0x0F: r = "vec4(1.0 / sqrt(_a.x))"; break;
+        case 0x12: {
+            std::string t = head;
+            if (mask & 8) t += "a0 = int(clamp(_a.x, -128.0, 127.0)); ";
+            if (mask & 4) t += "a1 = int(clamp(_a.y, -128.0, 127.0)); ";
+            return t + "}\n";
+        }
+        case 0x13: r = "_a"; break;
+        case 0x2E: case 0x2F: {
+            static const char* ops[6] = {"==", "!=", "<", "<=", ">", ">="};
+            unsigned ox = (ins >> 24) & 7, oy = (ins >> 21) & 7;
+            return head + "cx = (_a.x " + ops[std::min(ox, 5u)] + " _b.x); cy = (_a.y " + ops[std::min(oy, 5u)] + " _b.y); }\n";
+        }
+        default: r = "vec4(0.0)"; break;
+        }
+        return head + "vec4 _r = " + r + "; " + wr(dest, mask, "_r") + "}\n";
+    }
+    std::string call(uint32_t dest, uint32_t n) {
+        std::string name = "f" + num(dest) + "_" + num(n); uint32_t key = (dest << 8) | n;
+        if (done.count(key)) return name;
+        if (active.count(key) || dest >= 512) { { fail = true; why = __LINE__; } return name; }
+        active.insert(key); bool sf = in_fn; int sl = loop_depth; in_fn = true; loop_depth = 0;
+        std::string body; range(dest, n, body);
+        in_fn = sf; loop_depth = sl; active.erase(key); done.insert(key);
+        defs += "void " + name + "() {\n" + body + "}\n";
+        return name;
+    }
+    void range(uint32_t pc, uint32_t count, std::string& o) {
+        uint32_t end = pc + count;
+        while (pc < end && pc < 512 && !fail) {
+            uint32_t ins = code[pc]; unsigned op = ins >> 26;
+            if (op >= 0x30) { o += mad(ins); pc++; continue; }
+            uint32_t dest_off = (ins >> 10) & 0xFFF, n = ins & 0xFF;
+            switch (op) {
+            case 0x21: pc++; break;
+            case 0x22: if (in_fn) { fail = true; why = __LINE__; } o += "return;\n"; return;
+            case 0x23: if (loop_depth <= 0) { { fail = true; why = __LINE__; } return; } o += "if (" + cond(ins) + ") break;\n"; pc++; break;
+            case 0x24: o += call(dest_off, n) + "();\n"; pc++; break;
+            case 0x25: o += "if (" + cond(ins) + ") " + call(dest_off, n) + "();\n"; pc++; break;
+            case 0x26: o += "if (" + ubit(ins) + ") " + call(dest_off, n) + "();\n"; pc++; break;
+            case 0x27: case 0x28: {
+                if (dest_off <= pc) { { fail = true; why = __LINE__; } return; }
+                o += "if (" + (op == 0x27 ? ubit(ins) : cond(ins)) + ") {\n"; range(pc + 1, dest_off - (pc + 1), o);
+                o += "} else {\n"; if (n) range(dest_off, n, o); o += "}\n";
+                pc = dest_off + n; break;
+            }
+            case 0x29: {
+                if (dest_off <= pc) { { fail = true; why = __LINE__; } return; }
+                std::string k = num((ins >> 22) & 3), id = num(uid++);
+                o += "{ int sv" + id + " = aL; aL = (iu[" + k + "] >> 8) & 255; int it" + id + " = (iu[" + k + "] & 255) + 1; int inc" + id + " = (iu[" + k + "] >> 16) & 255;\n";
+                o += "for (int li" + id + " = 0; li" + id + " < it" + id + "; ++li" + id + ") {\n";
+                ++loop_depth; range(pc + 1, dest_off - pc, o); --loop_depth;
+                o += "aL += inc" + id + ";\n}\naL = sv" + id + "; }\n";
+                pc = dest_off + 1; break;
+            }
+            case 0x2A: case 0x2B: { fail = true; why = __LINE__; } return;                                  // geometry shader instructions
+            case 0x2C: case 0x2D: {
+                // A jump past the end of the current range just ends that range (function, branch or loop pass).
+                if (dest_off <= pc) { fail = true; why = __LINE__; return; }
+                std::string j = op == 0x2C ? cond(ins) : "(((bu >> " + num((ins >> 22) & 15) + ") & 1) == " + ((n & 1) ? "0" : "1") + ")";
+                uint32_t tgt = std::min(dest_off, end);
+                o += "if (!" + j + ") {\n"; range(pc + 1, tgt - (pc + 1), o); o += "}\n";
+                if (dest_off >= end) return;
+                pc = dest_off; break;
+            }
+            default: o += basic(ins); pc++; break;
+            }
+        }
+    }
+};
+struct GpuVs { GpuVs* alias = nullptr; GLuint prog = 0; bool ok = false, failed = false, pending = false; unsigned long long hash = 0; long long t_start = 0; bool saved = false; unsigned long long src_hash = 0; size_t src_size = 0; unsigned long long n_draws = 0, n_verts = 0; GLint u_fu = -1, u_bu = -1, u_iu = -1, u_dep = -1; };
+static bool g_par_compile = false;           // GL_KHR_parallel_shader_compile: the driver compiles in the background
+static std::unordered_map<uint64_t, GpuVs> g_gpu_vs;          // by cheap key (program words + wiring)
+static std::unordered_map<uint64_t, GpuVs*> g_gpu_by_source;    // by hash of the generated GLSL: identical programs are compiled once
+static GLuint g_gpu_vao = 0, g_gpu_vbo = 0, g_gpu_ebo = 0;
+static const bool g_cpu_vs_only = getenv("DENPA_CPU_VS") != nullptr;
+
+static GpuVs* gpu_vs_get(const PicaHost& host, uint32_t entry, unsigned nattr, const unsigned perm[16], unsigned total_out, const int sem[16][4]) {
+    const uint32_t* R = host.regs;
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&](uint32_t v) { h ^= v; h *= 1099511628211ull; h ^= h >> 29; };
+    for (int i = 0; i < 512; ++i) mix(host.code[i]);
+    for (int i = 0; i < 128; ++i) mix(host.swizzle[i]);
+    mix(entry); mix(nattr); mix(total_out); for (int i = 0; i < 16; ++i) mix(perm[i]);
+    for (unsigned o = 0; o < 7; ++o) mix(R[0x50 + o]);
+    auto it = g_gpu_vs.find(h);
+    if (it != g_gpu_vs.end()) {
+        GpuVs& e = it->second.alias ? *it->second.alias : it->second;
+        if (e.ok) return &e;
+        if (e.failed || !e.pending) return nullptr;
+        GLint done = 1; if (g_par_compile) glGetProgramiv(e.prog, 0x91B1 /*GL_COMPLETION_STATUS_KHR*/, &done);
+        if (!done) return nullptr;
+                                          // still compiling: this draw uses the CPU shader
+        GLint ok = 0; glGetProgramiv(e.prog, GL_LINK_STATUS, &ok); e.pending = false;
+        if (!ok) { char b[4096]; glGetProgramInfoLog(e.prog, sizeof b, nullptr, b); printf("vertex shader %016llx: link error, staying on the CPU: %s\n", e.hash, b); fflush(stdout); e.failed = true; return nullptr; }
+        e.u_fu = glGetUniformLocation(e.prog, "fu"); e.u_bu = glGetUniformLocation(e.prog, "bu"); e.u_iu = glGetUniformLocation(e.prog, "iu"); e.u_dep = glGetUniformLocation(e.prog, "dep");
+        e.ok = true;
+        if (!e.saved && p_glGetProgramBinary && !getenv("DENPA_NO_SHADER_CACHE")) {
+            e.saved = true; GLint len = 0; glGetProgramiv(e.prog, 0x8741 /*GL_PROGRAM_BINARY_LENGTH*/, &len);
+            if (len > 0) {
+                std::vector<char> data(len); GLsizei got = 0; GLenum fmt_id = 0; p_glGetProgramBinary(e.prog, len, &got, &fmt_id, data.data());
+                if (got > 0) {
+                    CreateDirectoryA("shader_cache", nullptr); char path[MAX_PATH]; snprintf(path, sizeof path, "shader_cache\\%016llx_%016llx.bin", e.src_hash, (unsigned long long)g_cache_salt);
+                    if (FILE* f = fopen(path, "wb")) { uint32_t fid = (uint32_t)fmt_id; fwrite(&fid, 4, 1, f); fwrite(data.data(), 1, got, f); fclose(f); }
+                }
+            }
+        }
+        return &e;
+    }
+    GpuVs& entry_gv = g_gpu_vs[h]; entry_gv.hash = h; entry_gv.failed = true; GpuVs* gvp = &entry_gv;
+    VsGen g; g.code = host.code; g.swz = host.swizzle; std::string body; g.range(entry, 512, body);
+    if (g.fail) { printf("vertex shader %016llx stays on the CPU (not translatable, translator line %d, entry %u)\n", (unsigned long long)h, g.why, entry); fflush(stdout); return nullptr; }
+    std::string src = "#version 330 core\n";
+    src += "layout(location=0) in vec4 a_attr[16];\n";            // slot k = shader input register k (the CPU places each attribute in its register's slot)
+
+    src += "uniform vec4 fu[96]; uniform int bu; uniform int iu[4]; uniform vec4 dep;\n";
+    src += "out vec4 v_color; out vec4 v_tc01; out vec4 v_tc2w;\n";
+    src += "vec4 vin[16]; vec4 rt[16]; vec4 vo[16]; int a0, a1, aL; bool cx, cy;\n";
+    src += g_exact_mul ? "float mz(float a, float b) { return (a == 0.0 || b == 0.0) ? 0.0 : a * b; }\n" : "float mz(float a, float b) { return a * b; }\n";
+    src += g_exact_mul ? "vec4 mz4(vec4 a, vec4 b) { return vec4(mz(a.x, b.x), mz(a.y, b.y), mz(a.z, b.z), mz(a.w, b.w)); }\n" : "vec4 mz4(vec4 a, vec4 b) { return a * b; }\n";
+    src += g_exact_mul ? "float dp3m(vec4 a, vec4 b) { return mz(a.x, b.x) + mz(a.y, b.y) + mz(a.z, b.z); }\n" : "float dp3m(vec4 a, vec4 b) { return dot(a.xyz, b.xyz); }\n";
+    src += "vec4 fuo(int base, int off) { int r = (base + off) & 127; return r >= 96 ? vec4(0.0, 0.0, 0.0, 1.0) : fu[r]; }\n";
+    src += g.defs;
+    src += "void vs_main() {\n" + body + "}\n";
+    src += "void main() {\n for (int i = 0; i < 16; ++i) { vin[i] = vec4(0.0); rt[i] = vec4(0.0); vo[i] = vec4(0.0); }\n a0 = 0; a1 = 0; aL = 0; cx = false; cy = false;\n";
+    src += " for (int i = 0; i < 16; ++i) vin[i] = a_attr[i];\n";
+    src += " vs_main();\n vec4 pos = vec4(0.0, 0.0, 0.0, 1.0); vec4 col = vec4(1.0); vec2 tc0 = vec2(0.0), tc1 = vec2(0.0), tc2 = vec2(0.0); float tcw = 1.0;\n";
+    for (unsigned r = 0; r < total_out && r < 7; ++r) for (int c = 0; c < 4; ++c) {
+        int sm = sem[r][c]; std::string v = "vo[" + std::to_string(r) + "]." + "xyzw"[c];
+        if (sm <= 3) src += std::string(" pos.") + "xyzw"[sm] + " = " + v + ";\n";
+        else if (sm >= 8 && sm <= 11) src += std::string(" col.") + "xyzw"[sm - 8] + " = " + v + ";\n";
+        else if (sm == 12) src += " tc0.x = " + v + ";\n"; else if (sm == 13) src += " tc0.y = " + v + ";\n";
+        else if (sm == 14) src += " tc1.x = " + v + ";\n"; else if (sm == 15) src += " tc1.y = " + v + ";\n";
+        else if (sm == 16) src += " tcw = " + v + ";\n";
+        else if (sm == 22) src += " tc2.x = " + v + ";\n"; else if (sm == 23) src += " tc2.y = " + v + ";\n";
+    }
+    src += " float w = pos.w; float ndcz = w != 0.0 ? pos.z / w : 0.0; float d01 = clamp(ndcz * dep.x + dep.y, 0.0, 1.0);\n";
+    src += " gl_Position = vec4(pos.x, pos.y, (d01 * 2.0 - 1.0) * w, w);\n v_color = clamp(col, 0.0, 1.0); v_tc01 = vec4(tc0, tc1); v_tc2w = vec4(tc2, tcw, 0.0);\n}\n";
+    uint64_t sh = 1469598103934665603ull; for (unsigned char ch : src) { sh ^= ch; sh *= 1099511628211ull; }
+    { auto f = g_gpu_by_source.find(sh); if (f != g_gpu_by_source.end()) { entry_gv.alias = f->second; return gpu_vs_get(host, entry, nattr, perm, total_out, sem); } }
+    g_gpu_by_source[sh] = gvp; GpuVs& gv = *gvp;
+    static const bool use_cache = !getenv("DENPA_NO_SHADER_CACHE") && p_glGetProgramBinary && p_glProgramBinary && p_glProgramParameteri;
+    char cache_path[MAX_PATH]; snprintf(cache_path, sizeof cache_path, "shader_cache\\%016llx_%016llx.bin", (unsigned long long)sh, (unsigned long long)g_cache_salt);
+    if (use_cache) {
+        if (FILE* f = fopen(cache_path, "rb")) {
+            uint32_t fmt_id = 0; std::vector<char> data; fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
+            if (n > 8 && fread(&fmt_id, 4, 1, f) == 1) { data.resize(n - 4); fread(data.data(), 1, n - 4, f); }
+            fclose(f);
+            if (!data.empty()) {
+                GLuint pr = glCreateProgram(); p_glProgramBinary(pr, fmt_id, data.data(), (GLsizei)data.size());
+                GLint ok = 0; glGetProgramiv(pr, GL_LINK_STATUS, &ok);
+                if (ok) {
+                    gv.prog = pr; gv.hash = h; gv.src_size = src.size(); gv.failed = false; gv.pending = false; gv.saved = true;
+                    gv.u_fu = glGetUniformLocation(pr, "fu"); gv.u_bu = glGetUniformLocation(pr, "bu"); gv.u_iu = glGetUniformLocation(pr, "iu"); gv.u_dep = glGetUniformLocation(pr, "dep");
+                    gv.ok = true; printf("vertex shader %016llx loaded from the shader cache\n", (unsigned long long)h); fflush(stdout);
+                    return &gv;
+                }
+            }
+        }
+    }
+    LARGE_INTEGER qa, qb, qf; QueryPerformanceCounter(&qa); QueryPerformanceFrequency(&qf);
+    GLuint vsh = glCreateShader(GL_VERTEX_SHADER); const char* sp = src.c_str(); glShaderSource(vsh, 1, &sp, nullptr); glCompileShader(vsh);
+    gv.src_hash = sh;
+    gv.prog = glCreateProgram(); if (use_cache) p_glProgramParameteri(gv.prog, 0x8257 /*GL_PROGRAM_BINARY_RETRIEVABLE_HINT*/, 1); glAttachShader(gv.prog, vsh); glAttachShader(gv.prog, g_fs_shader); glLinkProgram(gv.prog);
+    { LARGE_INTEGER qn; QueryPerformanceCounter(&qn); gv.t_start = qn.QuadPart; }
+    gv.src_size = src.size(); gv.failed = false; gv.pending = true;                         // compile errors show up as a link error at the next check
+    if (!g_par_compile) { GpuVs* r = gpu_vs_get(host, entry, nattr, perm, total_out, sem); return r; }
+    if (getenv("DENPA_VS_DUMP")) { printf("---- GLSL for vertex shader %016llx ----\n%s\n", (unsigned long long)h, src.c_str()); }
+    QueryPerformanceCounter(&qb);
+    printf("vertex shader %016llx translated for the GPU (%zu bytes of GLSL, built in %.1f ms)\n", (unsigned long long)h, src.size(), (double)(qb.QuadPart - qa.QuadPart) * 1000.0 / qf.QuadPart); fflush(stdout);
+    return &gv;
+}
+
 // ------------------------------------------------------------------ GL state
 struct Target { uint32_t va, w, h; GLuint fbo = 0, color = 0, depth = 0; uint32_t depth_va = 0; bool dirty = false; unsigned stamp = 0; };
 static unsigned g_stamp = 0;       // bumped whenever a target is drawn to or cleared; newest overlapping target wins on write-back
@@ -297,6 +549,7 @@ void main(){
 }
 )";
 
+
 static bool compile(GLuint& p) {
     auto mk = [&](GLenum t, const char* s) {
         GLuint sh = glCreateShader(t); glShaderSource(sh, 1, &s, nullptr); glCompileShader(sh);
@@ -306,6 +559,7 @@ static bool compile(GLuint& p) {
     };
     GLuint v = mk(GL_VERTEX_SHADER, VS_SRC), f = mk(GL_FRAGMENT_SHADER, FS_SRC);
     if (!v || !f) return false;
+    g_fs_shader = f;
     p = glCreateProgram(); glAttachShader(p, v); glAttachShader(p, f); glLinkProgram(p);
     GLint ok = 0; glGetProgramiv(p, GL_LINK_STATUS, &ok);
     if (!ok) { char b[2048]; glGetProgramInfoLog(p, sizeof b, nullptr, b); printf("GLSL link error: %s\n", b); return false; }
@@ -337,7 +591,20 @@ bool pica_gl_init() {
 #define X(T, N) N = (T)wglGetProcAddress(#N); if (!N) { printf("missing GL function %s\n", #N); return false; }
     GLAPI_LIST(X)
 #undef X
+    if (!getenv("DENPA_NO_PARALLEL_COMPILE")) {
+        typedef const GLubyte*(APIENTRY* GetStringi)(GLenum, GLuint); typedef void(APIENTRY* MaxThreads)(GLuint);
+        GetStringi gsi = (GetStringi)wglGetProcAddress("glGetStringi"); MaxThreads mt = (MaxThreads)wglGetProcAddress("glMaxShaderCompilerThreadsKHR");
+        GLint n = 0; glGetIntegerv(0x821D /*GL_NUM_EXTENSIONS*/, &n);
+        if (gsi && mt) for (GLint i = 0; i < n; ++i) { const char* e = (const char*)gsi(0x1F03 /*GL_EXTENSIONS*/, i); if (e && !strcmp(e, "GL_KHR_parallel_shader_compile")) { g_par_compile = true; break; } }
+        if (g_par_compile) mt(0xFFFFFFFFu);
+        printf("GL_KHR_parallel_shader_compile: %s\n", g_par_compile ? "yes (shaders compile in the background)" : "no");
+    }
     if (!compile(prog)) return false;
+    cur_prog = prog;
+    p_glGetProgramBinary = (PFNGLGETPROGRAMBINARYPROC)wglGetProcAddress("glGetProgramBinary"); p_glProgramBinary = (PFNGLPROGRAMBINARYPROC)wglGetProcAddress("glProgramBinary");
+    p_glProgramParameteri = (PFNGLPROGRAMPARAMETERIPROC)wglGetProcAddress("glProgramParameteri");
+    {   uint64_t hh = 1469598103934665603ull; auto add = [&](const char* t) { for (; t && *t; ++t) { hh ^= (unsigned char)*t; hh *= 1099511628211ull; } hh ^= 0xFF; };
+        add(FS_SRC); add((const char*)glGetString(GL_RENDERER)); add((const char*)glGetString(GL_VERSION)); add(VS_SRC); g_cache_salt = hh; }
     glGenVertexArrays(1, &vao); glBindVertexArray(vao);
     glGenBuffers(1, &vbo); glBindBuffer(GL_ARRAY_BUFFER, vbo);
     const int stride = 16 * 4;
@@ -559,11 +826,12 @@ static GLenum blend_factor(unsigned f) {
 }
 static GLenum blend_eq(unsigned e) { switch (e) { case 0: return GL_FUNC_ADD; case 1: return GL_FUNC_SUBTRACT; case 2: return GL_FUNC_REVERSE_SUBTRACT; case 3: return GL_MIN; default: return GL_MAX; } }
 static GLenum cmp_func(unsigned f) { static const GLenum t[8] = {GL_NEVER, GL_ALWAYS, GL_EQUAL, GL_NOTEQUAL, GL_LESS, GL_LEQUAL, GL_GREATER, GL_GEQUAL}; return t[f & 7]; }
-// Uniform locations are looked up once per name (the program never changes after init).
+// Uniform locations are looked up once per name and program (names are literals, so the address is the key).
 static GLint U(const char* name) {
-    static std::unordered_map<const char*, GLint> locs;      // keyed by the literal's address: cheap, names are literals
-    auto it = locs.find(name); if (it != locs.end()) return it->second;
-    return locs[name] = glGetUniformLocation(prog, name);
+    static std::unordered_map<GLuint, std::unordered_map<const char*, GLint>> locs;
+    auto& m = locs[cur_prog];
+    auto it = m.find(name); if (it != m.end()) return it->second;
+    return m[name] = glGetUniformLocation(cur_prog, name);
 }
 
 // ------------------------------------------------------------------ vertex-shader worker pool
@@ -602,6 +870,8 @@ static uint64_t qpc() { if (!g_prof_on) return 0; LARGE_INTEGER v; QueryPerforma
 static void prof_report() {
     LARGE_INTEGER f; QueryPerformanceFrequency(&f);
     g_vm_instructions += g_vs_instr_extra.exchange(0);
+    { size_t tot_big = 0; unsigned long long vb = 0, vs = 0; for (auto& kv : g_gpu_vs) { const GpuVs& g = kv.second; if (!g.n_draws) continue; if (g.src_size > 20000) { tot_big++; vb += g.n_verts; } else vs += g.n_verts; }
+      printf(" GPU vertex programs: %zu big (>20 KB GLSL) shaded %llu vertices, small ones %llu vertices\n", tot_big, vb, vs); }
     printf(" vm: %llu instructions, %.1f per vertex\n", (unsigned long long)g_vm_instructions, g_pverts ? (double)g_vm_instructions / g_pverts : 0.0);
     printf(" gl profile: vertex shading %.2f s (%llu verts), textures %.2f s, state+submit %.2f s\n", (double)g_pt[0] / f.QuadPart, (unsigned long long)g_pverts, (double)g_pt[1] / f.QuadPart, (double)g_pt[2] / f.QuadPart);
 }
@@ -609,7 +879,7 @@ void pica_gl_prof_reset() { memset(g_pt, 0, sizeof g_pt); g_pverts = 0; g_vm_ins
 void pica_gl_draw(const PicaHost& host, uint32_t trigger) {
     if (!g_ready) return;
     static bool prof_init = false; if (!prof_init) { prof_init = true; if (getenv("DENPA_PROFILE")) atexit(prof_report); }
-    uint64_t t_start = qpc();
+    uint64_t t_start = qpc(); const uint64_t g_slow_tex0 = g_pt[1];
     const uint32_t* R = host.regs;
     uint32_t count = R[0x228];
     if (g_trace) g_draw_in_frame++;
@@ -778,7 +1048,42 @@ void pica_gl_draw(const PicaHost& host, uint32_t trigger) {
     else if (prim == 1) { for (uint32_t i = 0; i + 2 < count; ++i) { if (i & 1) { tri.push_back(indices[i + 1]); tri.push_back(indices[i]); } else { tri.push_back(indices[i]); tri.push_back(indices[i + 1]); } tri.push_back(indices[i + 2]); } }
     else if (prim == 2) { for (uint32_t i = 1; i + 1 < count; ++i) { tri.push_back(indices[0]); tri.push_back(indices[i]); tri.push_back(indices[i + 1]); } }
     else { for (uint32_t i = 0; i + 2 < count; i += 3) { tri.push_back(indices[i]); tri.push_back(indices[i + 1]); tri.push_back(indices[i + 2]); } }
-    if (!g_trace && tri.size() >= 128) {                                           // data-parallel vertex shading
+    // ---- vertex shading on the GPU (falls back to the CPU interpreter below when the program cannot be translated)
+    GpuVs* gpu = nullptr; std::vector<float> g_attrs; std::vector<uint32_t> g_elems; unsigned g_nattr = 0; unsigned g_slot_mask = 0; unsigned g_slot_pos[16] = {};
+    static const bool uvlog_on = getenv("DENPA_UVLOG") != nullptr;
+    if (!g_cpu_vs_only && !g_trace && !uvlog_on && !use_gs && !tri.empty() && nattr >= 1)
+        gpu = gpu_vs_get(host, R[0x2BA] & 0xFFFF, nattr, perm, total_out, sem);
+    if (gpu) {
+        for (unsigned a = 0; a < nattr; ++a) if (perm[a] < 16) g_slot_mask |= 1u << perm[a];
+        for (unsigned k = 0, n = 0; k < 16; ++k) if (g_slot_mask >> k & 1) g_slot_pos[k] = n++;
+        g_nattr = (unsigned)__popcnt(g_slot_mask);
+        uint32_t lo = 0xFFFFFFFFu, hi = 0; for (uint32_t idx : tri) { lo = std::min(lo, idx); hi = std::max(hi, idx); }
+        std::vector<uint32_t> uniq; g_elems.resize(tri.size());
+        if (hi - lo < (1u << 20)) {
+            std::vector<int32_t> remap(hi - lo + 1, -1);
+            for (size_t i = 0; i < tri.size(); ++i) { int32_t& r = remap[tri[i] - lo]; if (r < 0) { r = (int32_t)uniq.size(); uniq.push_back(tri[i]); } g_elems[i] = (uint32_t)r; }
+        } else {
+            std::unordered_map<uint32_t, uint32_t> seen;
+            for (size_t i = 0; i < tri.size(); ++i) { auto r = seen.emplace(tri[i], (uint32_t)uniq.size()); if (r.second) uniq.push_back(tri[i]); g_elems[i] = r.first->second; }
+        }
+        g_attrs.assign(uniq.size() * g_nattr * 4, 0.0f);
+        for (size_t u = 0; u < uniq.size(); ++u) for (unsigned a = 0; a < nattr; ++a) {
+            if (perm[a] >= 16) continue;
+            float* d = &g_attrs[(u * g_nattr + g_slot_pos[perm[a]]) * 4]; d[0] = d[1] = d[2] = 0.0f; d[3] = 1.0f;
+            if (!attr[a].ok || ((R[0x202] >> (16 + a)) & 1)) { memcpy(d, host.fixed_attr[a], 16); continue; }
+            if (!attr_valid[a]) continue;
+            const Attr& A = attr[a];
+            uint32_t va = host.phys_to_va(base_phys + A.buf_off + uniq[u] * A.stride + A.vert_off);
+            unsigned csz = A.type == 3 ? 4 : A.type == 2 ? 2 : 1;
+            for (unsigned c = 0; c < A.comps; ++c) {
+                const uint8_t* q = host.mem + va + c * csz; float v;
+                switch (A.type) { case 0: v = (float)(int8_t)*q; break; case 1: v = (float)*q; break; case 2: v = (float)*(const int16_t*)q; break; default: memcpy(&v, q, 4); }
+                d[c] = v;
+            }
+        }
+        g_pverts += uniq.size(); gpu->n_draws++; gpu->n_verts += uniq.size();
+    }
+    if (!gpu && !g_trace && tri.size() >= 128) {                                   // data-parallel vertex shading
         std::vector<uint32_t> uniq; { std::unordered_map<uint32_t, uint32_t> seen; seen.reserve(tri.size()); for (uint32_t idx : tri) if (seen.emplace(idx, 0).second) uniq.push_back(idx); }
         if (uniq.size() >= 64) {
             std::vector<std::array<float, 16>> res(uniq.size());
@@ -790,9 +1095,9 @@ void pica_gl_draw(const PicaHost& host, uint32_t trigger) {
             for (size_t i = 0; i < uniq.size(); ++i) cache[uniq[i]] = res[i];
         }
     }
-    for (uint32_t idx : tri) { const auto& o = shade(idx); out_vertices.insert(out_vertices.end(), o.begin(), o.end()); }
-    g_pt[0] += qpc() - t_start; g_pverts += cache.size();
-    if (out_vertices.empty()) return;
+    if (!gpu) for (uint32_t idx : tri) { const auto& o = shade(idx); out_vertices.insert(out_vertices.end(), o.begin(), o.end()); }
+    g_pt[0] += qpc() - t_start; if (!gpu) g_pverts += cache.size();
+    if (gpu ? g_elems.empty() : out_vertices.empty()) return;
     uint64_t t_gl = qpc();
 
     // ---- GL state
@@ -815,7 +1120,7 @@ void pica_gl_draw(const PicaHost& host, uint32_t trigger) {
         uint32_t bc = R[0x103]; glBlendColor((bc & 255) / 255.0f, (bc >> 8 & 255) / 255.0f, (bc >> 16 & 255) / 255.0f, (bc >> 24) / 255.0f);
     } else glDisable(GL_BLEND);
 
-    glUseProgram(prog);
+    cur_prog = gpu ? gpu->prog : prog; glUseProgram(cur_prog);
     // textures
     int tex_en[3]; static const uint32_t TB[3] = {0x81, 0x91, 0x99}, TA[3] = {0x85, 0x95, 0x9D}, TF[3] = {0x8E, 0x96, 0x9E};
     for (int t = 0; t < 3; ++t) {
@@ -883,11 +1188,34 @@ void pica_gl_draw(const PicaHost& host, uint32_t trigger) {
     glUniform1i(U("light_en"), !(R[0x8F] & 1) ? 0 : 1);   // 0x8F bit 0: fragment lighting enable
     uint32_t bc = R[0xFD]; glUniform4f(U("tbuf"), (bc & 255) / 255.0f, (bc >> 8 & 255) / 255.0f, (bc >> 16 & 255) / 255.0f, (bc >> 24) / 255.0f);
     uint32_t at = R[0x104]; glUniform1i(U("atest_en"), at & 1); glUniform1i(U("atest_fn"), (at >> 4) & 7); glUniform1f(U("atest_ref"), ((at >> 8) & 255) / 255.0f);
-    glBindVertexArray(vao); glBindBuffer(GL_ARRAY_BUFFER, vbo);
-    glBufferData(GL_ARRAY_BUFFER, out_vertices.size() * 4, out_vertices.data(), GL_STREAM_DRAW);
-    glDrawArrays(GL_TRIANGLES, 0, (GLsizei)(out_vertices.size() / 16));
+    if (gpu) {
+        glUniform4fv(gpu->u_fu, 96, &host.uniforms[0][0]);
+        glUniform1i(gpu->u_bu, (int)(R[0x2B0] & 0xFFFF));
+        int iu[4]; for (int i = 0; i < 4; ++i) iu[i] = (int)R[0x2B1 + i];
+        glUniform1iv(gpu->u_iu, 4, iu);
+        glUniform4f(gpu->u_dep, depth_scale, depth_off, 0.0f, 0.0f);
+        if (!g_gpu_vao) { glGenVertexArrays(1, &g_gpu_vao); glGenBuffers(1, &g_gpu_vbo); glGenBuffers(1, &g_gpu_ebo); }
+        glBindVertexArray(g_gpu_vao); glBindBuffer(GL_ARRAY_BUFFER, g_gpu_vbo);
+        glBufferData(GL_ARRAY_BUFFER, g_attrs.size() * 4, g_attrs.data(), GL_STREAM_DRAW);
+        for (unsigned i = 0; i < 16; ++i) {
+            if (g_slot_mask >> i & 1) { glEnableVertexAttribArray(i); glVertexAttribPointer(i, 4, GL_FLOAT, GL_FALSE, g_nattr * 16, (void*)(uintptr_t)(g_slot_pos[i] * 16)); }
+            else glDisableVertexAttribArray(i);
+        }
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, g_gpu_ebo);
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, g_elems.size() * 4, g_elems.data(), GL_STREAM_DRAW);
+        glDrawElements(GL_TRIANGLES, (GLsizei)g_elems.size(), GL_UNSIGNED_INT, nullptr);
+    } else {
+        glBindVertexArray(vao); glBindBuffer(GL_ARRAY_BUFFER, vbo);
+        glBufferData(GL_ARRAY_BUFFER, out_vertices.size() * 4, out_vertices.data(), GL_STREAM_DRAW);
+        glDrawArrays(GL_TRIANGLES, 0, (GLsizei)(out_vertices.size() / 16));
+    }
     tg->dirty = true; tg->stamp = ++g_stamp;
     g_pt[2] += qpc() - t_gl;
+    if (g_prof_on) {
+        LARGE_INTEGER qf; QueryPerformanceFrequency(&qf); double tot = (double)(qpc() - t_start) * 1000.0 / qf.QuadPart;
+        if (tot > 40.0) printf("SLOW DRAW %.1f ms: shading %.1f, textures %.1f, gl submit %.1f (gpu %d, %zu elements, %zu cpu verts)\n", tot, (double)(t_gl - t_start) * 1000.0 / qf.QuadPart,
+            (double)(g_pt[1] - g_slow_tex0) * 1000.0 / qf.QuadPart, (double)(qpc() - t_gl) * 1000.0 / qf.QuadPart, gpu ? 1 : 0, g_elems.size(), out_vertices.size() / 16);
+    }
     if (g_trace) {
         float mnx = 1e9f, mxx = -1e9f, mny = 1e9f, mxy = -1e9f;
         for (size_t i = 0; i < out_vertices.size() / 16; ++i) { const float* v = &out_vertices[i * 16]; float w = v[3] ? v[3] : 1; mnx = std::min(mnx, v[0] / w); mxx = std::max(mxx, v[0] / w); mny = std::min(mny, v[1] / w); mxy = std::max(mxy, v[1] / w); }

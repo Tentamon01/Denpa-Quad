@@ -21,3 +21,4 @@ cheats/
 .claude/
 *.pkl
 *.log
+shader_cache/
