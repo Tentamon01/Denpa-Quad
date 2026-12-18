@@ -20,13 +20,13 @@ static class Program
     }
 }
 
-record GameInfo(int Number, string Title, string Subtitle, string Rom, bool ImportSupported);
+record GameInfo(int Number, string Title, string Subtitle, string Rom, bool ImportSupported, bool Playable = false);
 
 class MainForm : Form
 {
     static readonly GameInfo[] Games =
     {
-        new(1, "The Denpa Men", "They Came By Wave", "The Denpa Men.cxi", true),
+        new(1, "The Denpa Men", "They Came By Wave", "The Denpa Men.cxi", true, true),
         new(2, "The Denpa Men 2", "Beyond the Waves", "The Denpa Men 2 .cxi", false),
         new(3, "The Denpa Men 3", "The Rise of Digitoll", "The Denpa Men 3 .cxi", false),
         new(4, "Denpa Ningen no RPG FREE!", "Japanese, free-to-play", "z042 - Denpa Ningen no RPG FREE!.3ds", false),
@@ -169,8 +169,8 @@ class MainForm : Form
     {
         string exe = P("build", $"denpa{g.Number}.exe"), data = P("extracted", g.Number.ToString()), rom = RomPath(g);
         bool hasRom = rom != null, built = File.Exists(exe) && Directory.Exists(data);
-        bool ready = hasRom && built;
-        string status = ready ? "Ready to play" : !hasRom ? "Choose your game file" : "Needs setup";
+        bool ready = g.Playable && hasRom && built;
+        string status = !g.Playable ? "Not playable yet" : ready ? "Ready to play" : !hasRom ? "Choose your game file" : "Needs setup";
         Color accent = Theme.GameAccent[g.Number - 1];
         var card = new CardPanel { Accent = accent, Band = 10 };
         var logo = BannerArt.Logo(root, g.Number);
@@ -207,7 +207,7 @@ class MainForm : Form
         };
         PillButton Small(string text, Action a) { var b = new PillButton { Text = text, Small = true, Base = Color.FromArgb(120, 150, 200), Size = new Size(66, 34) }; b.Click += (_, _) => a(); return b; }
         var file = Small("ROM…", () => ChooseRom(g));
-        var setup = new PillButton { Text = "Set up", Small = true, Base = Color.FromArgb(70, 170, 90), Size = new Size(78, 34), Visible = hasRom && !built };
+        var setup = new PillButton { Text = "Set up", Small = true, Base = Color.FromArgb(70, 170, 90), Size = new Size(78, 34), Visible = g.Playable && hasRom && !built };
         setup.Click += (_, _) => SetUpGame(g, rom);
         var saves = Small("Saves", () => OpenFolder(P("saves", g.Number.ToString())));
         var states = Small("States", () => OpenFolder(P("states", g.Number.ToString())));
