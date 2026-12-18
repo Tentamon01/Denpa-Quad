@@ -135,8 +135,9 @@ Debug: report() prints per-thread SVC counts; DENPA_TRACE_WAITN=1 logs the first
   and then sets its counter to max+1.
 - Config layout: +0 dirty; +4 gain[3][4] floats; +0x34 rate multiplier; +0x38 u8 channels flag, +0x39 u8 format (2 = DSP-ADPCM);
   +0x4A buffer-queue dirty mask, +0x4C 4 x 20 B queue entries {phys, len, ps, yn1, yn2, dirty u8, loop u8, id u16};
-  +0xA0 enable, +0xA2 sync, +0xA4 play position; embedded buffer: +0xAC phys, +0xB0 len, +0xB4 ps, +0xB6/+0xB8 yn,
-  +0xBA adpcm_dirty, +0xBB loop, +0xBC id (all u32 are half-swapped "dsp32").
+  +0xA0 enable, +0xA2 sync, +0xA4 play position; embedded buffer: +0xAC phys, +0xB0 len,
+  +0xB4 flags (bits 0-1 channels, 2-3 format), +0xB6 ps, +0xB8/+0xBA yn, +0xBC flags (bit 0 ADPCM state valid, bit 1 loop),
+  +0xBE id (all u32 are half-swapped "dsp32").
 - Dirty bits: 2 coefficients, 4 partial reset, 16 enable, 18 rate, 19 queue, 25-27 gains, 28 sync, 29 reset, 30 embedded buffer.
 - ADPCM buffers are decoded lazily (the streamer keeps filling a buffer while it plays). Streams = two mono sources
   (L/R) fed 8192-byte blocks (14336 samples) from BGM_*.bcstm.
@@ -207,12 +208,15 @@ thread's RIP, resolves symbols through the PDB). Findings and fixes, biggest fir
   The game drops results that arrive in under 1 s, so the reply sleeps the caller 1.5 s (ipc_delay_ns). APs are seeded by the date (DENPA_AP_SEED / DENPA_AP_COUNT override).
 - Known issue: Denpa Man "Found" date shows 1/1/1900 (RTC/date source not provided yet).
 
-## Audio: sample format (game 1)
-The config byte at source+0x39 is the interpolation mode, not the sample format, and the game rarely sets the
-format dirty bit. Music is sequenced (short looped ADPCM instrument samples), so reading that byte as the format
-decoded instruments as PCM16 noise. The runtime now detects DSP-ADPCM from the data (header byte of each 8-byte
-frame = coef 0-7 << 4 | scale 0-12 over the first 64 frames). DENPA_FMT_MODE=0/1 restores the old rules for
-comparison. The old "mute short looping tones" workaround is off (DENPA_MUTE_LOOP_TONES=1 turns it back on).
+## Audio: sample format and voices (game 1)
+Music is sequenced: many short ADPCM instrument samples, usually a one-shot attack (embedded buffer) followed by a looped
+sustain (queue entry). Format and channels come from the flags at +0xB4; the byte at +0x39 is the interpolation mode.
+- A source that runs out of buffers must switch itself off (status enabled = 0, buffer update set, current id 0). Without
+  that the game thinks the voice is still busy, runs out of its 24 voices in battles and drops notes and effects.
+- Partial reset (dirty bit 4) must also stop the buffer that is playing, or a new sound waits for the old one to end (late notes).
+- Same battle, vblanks 81294-83900: 2416 sounds started before the fix, 3432 after (looped ones 470 -> 1153).
+- Save states made before the fix hold a wrong format, so it is guessed from the data until the game sets it again.
+- Debug: DENPA_FMT_LOG=1 logs every sound start (DSPSTART) and queue entry. DENPA_FMT_MODE=2 forces the old guess.
 
 ## Save format (game 1), first findings
 savedata.bin is a packed bit stream, not encrypted: UTF-16 names appear shifted left by 1 bit.
@@ -304,3 +308,9 @@ Stat model (user): stats depend on both body size and antenna, and each antenna 
 - The geometry shader unit has its own code (4096 words), operand descriptors and uniforms: regs 0x280-0x2AD, same layout as 0x2B0-0x2DD. While reg 0x244 bit 0 is 0, vertex shader uploads go to it too.
 - Point mode (reg 0x252 & 3 = 0): the vertex shader outputs (mask 0x2BD, count 0x24A + 1) fill the inputs (count 0x289 + 1, mapped by 0x28B/0x28C); SETEMIT/EMIT build triangles; outputs are packed with mask 0x28D and use the usual 0x50.. semantics. Other modes print a note and are skipped.
 - Save states: the unit is stored after the end marker, so older states still load.
+
+### Audio cushion (crackling)
+- Each audio slot is 160 frames (4.9 ms). Heavy battle frames make emulation fall 50-115 ms behind real time (measured with
+  DENPA_AUDIO_LAG=1), and a 40 ms queue ran dry, which crackles. The cushion now starts at 8 slots and grows by half after every
+  real dry spell (up to 30 slots, 147 ms). State loads and the first start do not count. DENPA_AUDIO_LOG=1 prints each refill.
+- The real fix is speed: vertex shading is the biggest cost in battles (about 15 s of a 60 s test).

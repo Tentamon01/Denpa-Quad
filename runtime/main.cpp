@@ -2017,13 +2017,33 @@ static void audio_init() {
 static std::vector<int16_t> wav_capture;                 // DENPA_AUDIO_WAV=<file>: everything mixed, written at exit
 static void audio_submit_raw(const int16_t* samples);
 static void audio_submit(const int16_t* samples) {
+    if (getenv("DENPA_AUDIO_LAG")) {                     // how far audio production runs behind real time (the cushion that would be needed)
+        static LARGE_INTEGER f{}, t0{}; static uint64_t n = 0; static double worst = 0, best = 1e9, mx = 0; LARGE_INTEGER now; QueryPerformanceCounter(&now);
+        if (!f.QuadPart) { QueryPerformanceFrequency(&f); t0 = now; }
+        if (++n > 400) {
+            double lag = (double)(now.QuadPart - t0.QuadPart) / f.QuadPart * 1000.0 - (double)n * 160.0 / audio_sample_rate * 1000.0;
+            static double base = lag; static bool have = false; if (!have) { have = true; base = lag; }
+            double rel = lag - base; worst = std::max(worst, rel); best = std::min(best, rel); mx = std::max(mx, rel);
+            if (n % 204 == 0) { printf("audio lag (ms) vblank %u: drift %.1f, worst this second %.1f, best %.1f, overall worst %.1f\n", vblanks, rel, worst, best, mx); worst = -1e9; best = 1e9; }
+        }
+    }
     // Keep a ~40 ms cushion queued against pacing jitter. When the device ran dry (start, fast-forward, a stall),
     // refill the cushion with silence and fade the sound back in, or every later frame plays late and clicks.
     static unsigned fade_in = 0;
     if (audio_device && !fast_forward_active()) {
         unsigned queued = 0;
         for (AudioSlot& s : audio_slots) if (s.prepared && !(s.header.dwFlags & WHDR_DONE)) ++queued;
-        if (queued < 2) { static unsigned refills = 0; if (getenv("DENPA_AUDIO_LOG")) printf("audio refill %u at vblank %u (queued %u)\n", ++refills, vblanks, queued); int16_t silence[320]{}; for (int i = 0; i < 8; ++i) audio_submit_raw(silence); fade_in = 4; }
+        // Each slot is 160 frames = 4.9 ms. Emulation sometimes falls behind real time for 50-100 ms (heavy battle frames);
+        // the queue then runs dry and the music crackles. After every dry spell the cushion grows (up to ~150 ms).
+        static unsigned cushion = 8, refills = 0;
+        if (queued < 2) {
+            static unsigned last_refill_vb = 0; ++refills;
+            const bool jump = vblanks > last_refill_vb + 600 || vblanks < last_refill_vb;      // state load / first start: not a real stall
+            if (refills > 1 && !jump) cushion = std::min(cushion + cushion / 2 + 2, 30u);
+            last_refill_vb = vblanks;
+            if (getenv("DENPA_AUDIO_LOG")) printf("audio refill %u at vblank %u (queued %u), cushion now %u slots\n", refills, vblanks, queued, cushion);
+            int16_t silence[320]{}; for (unsigned i = 0; i < cushion; ++i) audio_submit_raw(silence); fade_in = 4;
+        }
     }
     if (fade_in) {
         int16_t faded[320];
@@ -2093,6 +2113,7 @@ struct DspSource {
     bool has_cur = false; DspBuf cur; std::vector<int16_t> pcm; uint32_t cur_frames = 0; double pos = 0;
     uint32_t dec_upto = 0, cur_va = 0;                   // frames of `pcm` decoded so far; guest address of the data
     uint16_t cur_id = 0, last_id = 0; bool buffer_update = false;
+    bool format_known = false;                           // the game has set the format since start/state load (older states stored a wrong one)
     double st_sq = 0, st_abs = 0, st_diff = 0, st_last = 0, st_peak = 0; uint64_t st_n = 0;   // DENPA_DSP_LOG: per-source statistics
 };
 static DspSource dsp_src[24];
@@ -2100,12 +2121,11 @@ static bool dsp_real_audio_seen = false;                 // once a game source p
 
 // Start a buffer: locate its memory. The samples themselves are decoded lazily (dsp_ensure) as playback reaches
 // them, because streaming games keep filling a buffer while the DSP is already playing the start of it.
-// The configured format is not reliable here (the byte read as "format" is really the interpolation mode, and the
-// game rarely flags a format change), so look at the data: DSP-ADPCM is 8-byte frames whose header byte is
-// (coefficient index 0-7) << 4 | scale 0-12, which PCM data almost never matches over many frames.
-static unsigned dsp_guess_format(const DspBuf& b, unsigned configured, unsigned channels) {
-    static const int mode = getenv("DENPA_FMT_MODE") ? atoi(getenv("DENPA_FMT_MODE")) : 2;
-    if (mode != 2 || !b.len) return configured;
+// Fallback for sources whose format is not known yet (older save states): look at the data. DSP-ADPCM is 8-byte
+// frames whose header byte is (coefficient index 0-7) << 4 | scale 0-12, which PCM almost never matches for long.
+static unsigned dsp_guess_format(const DspBuf& b, unsigned configured, unsigned channels, bool known) {
+    static const int mode = getenv("DENPA_FMT_MODE") ? atoi(getenv("DENPA_FMT_MODE")) : 0;   // 0 = trust the configuration, 2 = old guess
+    if ((mode != 2 && known) || !b.len) return configured;
     uint32_t frames = (b.len + 13) / 14, check = std::min<uint32_t>(frames, 64);
     uint32_t va = audio_buffer_va(b.phys, check * 8);
     if (!va) return configured;
@@ -2171,21 +2191,23 @@ static void dsp_run_source(unsigned idx, uint32_t cfg, uint32_t coefs_addr, uint
         // Dirty bits (as in the DSP's shared structure): 0 format, 1 mono/stereo, 2 ADPCM coefficients, 3 partial embedded
         // buffer, 4 partial reset, 16 enable, 18 rate, 19 buffer queue, 25..27 gains, 28 sync, 29 reset, 30 embedded buffer.
         if (dirty & (1u << 29)) { s = DspSource{}; }                      // reset
-        if (dirty & (1u << 4)) s.queue.clear();                           // partial reset
+        if (dirty & (1u << 4)) {                                          // partial reset: a new sound takes over this source at once
+            s.queue.clear(); if (s.has_cur) { s.has_cur = false; s.pos = 0; s.hist[0] = s.hist[1] = 0; }
+        }
         if (dirty & (1u << 16)) s.enabled = LD8(cfg + 160) != 0;
         if (dirty & (1u << 28)) s.sync = LD16(cfg + 162);
         if (dirty & (1u << 18)) { memcpy(&s.rate, M + cfg + 52, 4); if (!(s.rate > 0.0f && s.rate < 16.0f)) s.rate = 1.0f; }
         if (dirty & (1u << 2)) for (unsigned i = 0; i < 16; ++i) s.coefs[i] = (int16_t)LD16(coefs_addr + i * 2);
         if (dirty & (1u << 25)) memcpy(s.gain, M + cfg + 4, 16);          // gain of mix 0 (main output): L, R, rear L, rear R
-        // Format/channels live in both frame regions but the game only rewrites the one it changes: trust the bytes
-        // when flagged dirty, or when non-zero (a zero byte in the other region is just "not written yet").
-        static const int fmt_mode = getenv("DENPA_FMT_MODE") ? atoi(getenv("DENPA_FMT_MODE")) : 0;
-        if ((dirty & 3) || (fmt_mode == 0 && LD8(cfg + 0x39))) { s.format = LD8(cfg + 0x39) & 3; s.channels = LD8(cfg + 0x38) == 2 ? 2 : 1; }
-        if ((dirty & 4) && LD8(cfg + 0x39) == 0) s.format = 2;            // ADPCM coefficients are only ever uploaded for ADPCM sources (the format byte is not always rewritten)
+        // Embedded buffer block (+0xAC): u32 phys, u32 length, u16 flags (bits 0-1 channels, 2-3 format: 0 PCM8, 1 PCM16,
+        // 2 ADPCM), u16 ps, s16 yn[2], u16 flags (bit 0 ADPCM state valid, bit 1 looping), u16 buffer id.
+        const uint16_t flags1 = LD16(cfg + 0xB4), flags2 = LD16(cfg + 0xBC);
+        if (dirty & ((1u << 0) | (1u << 30))) { s.format = (flags1 >> 2) & 3; s.format_known = true; }
+        if (dirty & ((1u << 1) | (1u << 30))) s.channels = (flags1 & 3) == 2 ? 2 : 1;
         if (dirty & (1u << 30)) {                                         // embedded buffer
             DspBuf b; b.phys = dsp32(cfg + 172); b.len = dsp32(cfg + 176); b.format = s.format; b.channels = s.channels;
-            b.ps = LD16(cfg + 180); b.yn[0] = (int16_t)LD16(cfg + 182); b.yn[1] = (int16_t)LD16(cfg + 184);
-            b.adpcm_dirty = LD8(cfg + 186) != 0; b.looping = LD8(cfg + 187) != 0; b.id = LD16(cfg + 188); b.from_queue = false;
+            b.ps = LD16(cfg + 0xB6); b.yn[0] = (int16_t)LD16(cfg + 0xB8); b.yn[1] = (int16_t)LD16(cfg + 0xBA);
+            b.adpcm_dirty = flags2 & 1; b.looping = (flags2 >> 1) & 1; b.id = LD16(cfg + 0xBE); b.from_queue = false;
             if (getenv("DENPA_FMT_LOG")) { printf("EMB src %u dirty %08x:", idx, dirty); for (int i = 0x34; i < 0x3C; ++i) printf(" %02x", LD8(cfg + i)); printf(" |"); for (int i = 0x9C; i < 0xC0; ++i) printf(" %02x", LD8(cfg + i)); printf("\n"); }
             if (getenv("DENPA_DSP_LOG")) printf("DSP src %u config: dirty %08x +38 %02x %02x %02x %02x\n", idx, dirty, LD8(cfg + 0x38), LD8(cfg + 0x39), LD8(cfg + 0x3A), LD8(cfg + 0x3B));
             if (getenv("DENPA_DSP_LOG") && idx >= 7) { static int dn = 0; if (dn++ < 10) { printf("  cfg  %08x:", cfg); for (int i = 0x34; i < 0x50; ++i) printf(" %02x", LD8(cfg + i)); printf("\n  other%08x:", cfg ^ 0x20000); for (int i = 0x34; i < 0x50; ++i) printf(" %02x", LD8((cfg ^ 0x20000) + i)); printf("  (src fmt %u ch %u coef-dirty %d)\n", s.format, s.channels, (dirty >> 2) & 1); } }
@@ -2198,6 +2220,7 @@ static void dsp_run_source(unsigned idx, uint32_t cfg, uint32_t coefs_addr, uint
                 b.phys = dsp32(q); b.len = dsp32(q + 4); b.format = s.format; b.channels = s.channels;
                 b.ps = LD16(q + 8); b.yn[0] = (int16_t)LD16(q + 10); b.yn[1] = (int16_t)LD16(q + 12);
                 b.adpcm_dirty = LD8(q + 14) != 0; b.looping = LD8(q + 15) != 0; b.id = LD16(q + 16); b.from_queue = true;
+                if (getenv("DENPA_FMT_LOG")) printf("QUE src %u entry %u phys %08x len %u dirty %d loop %d id %u\n", idx, i, b.phys, b.len, b.adpcm_dirty, b.looping, b.id);
                 s.queue.push_back(b);
             }
             ST16(cfg + 74, 0);
@@ -2213,13 +2236,16 @@ static void dsp_run_source(unsigned idx, uint32_t cfg, uint32_t coefs_addr, uint
     const float vol = (music ? g_opt.vol_music : g_opt.vol_sfx) / 100.0f;
     for (unsigned i = 0; i < 160 && s.enabled; ++i) {
         if (!s.has_cur) {
-            if (s.queue.empty()) break;
+            if (s.queue.empty()) {                                         // ran out of data: the source switches itself off, which frees the voice for the game
+                if (i == 0) { s.enabled = false; s.buffer_update = true; s.last_id = s.cur_id; s.cur_id = 0; }
+                break;
+            }
             s.cur = s.queue.front(); s.queue.pop_front();
             if (getenv("DENPA_DSP_LOG") && (s.cur.format != s.format || s.cur.channels != s.channels)) printf("DSP src %u: buffer pushed as fmt %u ch %u, source now fmt %u ch %u\n", idx, s.cur.format, s.cur.channels, s.format, s.channels);
-            s.cur.format = dsp_guess_format(s.cur, s.format, s.channels); s.cur.channels = s.channels;
-            if (getenv("DENPA_FMT_LOG")) printf("DSPSTART %08x len %u fmt %u ch %u loop %d\n", s.cur.phys, s.cur.len, s.cur.format, s.cur.channels, s.cur.looping);                 // format is applied when the buffer starts playing
+            s.cur.format = dsp_guess_format(s.cur, s.format, s.channels, s.format_known); s.cur.channels = s.channels;
+            if (getenv("DENPA_FMT_LOG")) printf("DSPSTART vb %u src %u g %.2f %.2f ", vblanks, idx, s.gain[0], s.gain[1]), printf("%08x len %u fmt %u ch %u loop %d\n", s.cur.phys, s.cur.len, s.cur.format, s.cur.channels, s.cur.looping);                 // format is applied when the buffer starts playing
             dsp_decode_buffer(s, s.cur); s.pos = std::fmod(s.pos, 1.0); s.has_cur = s.cur_frames != 0;
-            s.last_id = s.cur_id; s.cur_id = s.cur.id; if (s.cur.from_queue) s.buffer_update = true;
+            s.last_id = 0; s.cur_id = s.cur.id; if (s.cur.from_queue) s.buffer_update = true;
             dsp_real_audio_seen = true;
             if (!s.has_cur) continue;                                      // unreadable buffer: skip it
         }
