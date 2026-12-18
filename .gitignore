@@ -1,0 +1,23 @@
+extracted/
+*.bin
+
+build/
+__pycache__/
+roms/
+saves/
+
+# game images (never commit)
+*.cxi
+*.3ds
+*.cia
+*.cci
+*.wav
+states/
+config/
+denpa/
+launcher/bin/
+launcher/obj/
+cheats/
+.claude/
+*.pkl
+*.log
