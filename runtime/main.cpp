@@ -2669,25 +2669,51 @@ static void hook_init() {
 }
 // DENPA_PROBE=<hex fn>:<hex a0>:<hex a1>:<hex a2>:<hex a3>:<f0>:<f1>[;...] (with DENPA_PROBE_FROM=<vblank>): calls those guest functions once from the running thread.
 // With DENPA_SHADOW=1 this shadow-verifies decompiled functions the normal run never reaches (the arguments must point at valid memory).
-struct ProbeCall { uint32_t fn, a[4]; float f[2]; bool done; bool deref[4]; bool last[4]; };   // an argument written $ is the previous probe's result   // an argument written *<hex> is the word at that guest address
+struct ProbeCall { uint32_t fn, a[4]; float f[2]; bool done; bool deref[4]; bool last[4]; bool base[4]; std::vector<std::pair<uint32_t, uint32_t>> pokes; std::vector<char> poke_base; };
+// An argument written $ is the previous probe's result, % the result of the first probe (a block allocated for the test). An entry written @<off>=<value>,... pokes
+// 32-bit words at <off> from the first probe's result (a value written %+<hex> is that address plus an offset; the entry makes no call).
 static std::vector<ProbeCall> g_probes;
 static void probe_init() {
     const char* e = getenv("DENPA_PROBE"); if (!e) return;
     for (const char* p = e; *p; ) {
         ProbeCall pc{}; char* q = (char*)p;
-        pc.fn = strtoul(q, &q, 16); for (int i = 0; i < 4 && *q == ':'; ++i) { char* t = q + 1; if (*t == '$') { pc.last[i] = true; q = t + 1; continue; } if (*t == '*') { pc.deref[i] = true; ++t; } pc.a[i] = strtoul(t, &q, 16); }
+        if (*q == '@') {
+            ++q;
+            for (;;) {
+                const uint32_t off = strtoul(q, &q, 16); if (*q != '=') break; ++q;
+                bool rel = false; if (*q == '%') { rel = true; ++q; if (*q == '+') ++q; }
+                const uint32_t v = (*q && *q != ',' && *q != ';') ? strtoul(q, &q, 16) : 0;
+                pc.pokes.push_back({off, v}); pc.poke_base.push_back(rel); if (*q == ',') ++q; else break;
+            }
+            g_probes.push_back(pc); p = q; if (*p == ';') ++p; else break; continue;
+        }
+        pc.fn = strtoul(q, &q, 16);
+        for (int i = 0; i < 4 && *q == ':'; ++i) {
+            char* t = q + 1;
+            if (*t == '$') { pc.last[i] = true; q = t + 1; continue; }
+            if (*t == '%') { pc.base[i] = true; q = t + 1; continue; }
+            if (*t == '*') { pc.deref[i] = true; ++t; }
+            pc.a[i] = strtoul(t, &q, 16);
+        }
         for (int i = 0; i < 2 && *q == ':'; ++i) pc.f[i] = (float)strtod(q + 1, &q);
         g_probes.push_back(pc); p = q; if (*p == ';') ++p; else break;
     }
 }
 static void probe_check(CPU& c) {
     static const unsigned from = getenv("DENPA_PROBE_FROM") ? atoi(getenv("DENPA_PROBE_FROM")) : 0;
+    static uint32_t last_result = 0, first_result = 0; static bool have_first = false;
     if (vblanks < from || c.pc < TEXT_BASE || c.pc >= TEXT_BASE + TEXT_CHUNKS * CHUNK_BYTES) return;
     for (ProbeCall& p : g_probes) if (!p.done) {
-        p.done = true; CPU* prev = g_ov_cpu; g_ov_cpu = &c;
-        uint32_t av[4]; static uint32_t last_result = 0; for (int i = 0; i < 4; ++i) av[i] = p.last[i] ? last_result : p.deref[i] ? LD32(p.a[i]) : p.a[i];
+        p.done = true;
+        if (!p.pokes.empty()) {
+            for (size_t i = 0; i < p.pokes.size(); ++i) ST32(first_result + p.pokes[i].first, p.poke_base[i] ? first_result + p.pokes[i].second : p.pokes[i].second);
+            continue;
+        }
+        CPU* prev = g_ov_cpu; g_ov_cpu = &c;
+        uint32_t av[4]; for (int i = 0; i < 4; ++i) av[i] = p.base[i] ? first_result : p.last[i] ? last_result : p.deref[i] ? LD32(p.a[i]) : p.a[i];
         uint32_t r = guest_call(p.fn, av[0], av[1], av[2], av[3], p.f[0], p.f[1], 0, 0);
-        g_ov_cpu = prev; last_result = r; printf("[probe v%u] %08x(%08x %08x %08x %08x) -> %08x\n", vblanks, p.fn, p.a[0], p.a[1], p.a[2], p.a[3], r); fflush(stdout);
+        g_ov_cpu = prev; last_result = r; if (!have_first) { first_result = r; have_first = true; }
+        printf("[probe v%u] %08x(%08x %08x %08x %08x) -> %08x\n", vblanks, p.fn, av[0], av[1], av[2], av[3], r); fflush(stdout);
     }
 }
 static void hook_check(CPU& c) {
