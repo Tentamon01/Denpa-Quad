@@ -2667,6 +2667,29 @@ static void hook_init() {
     for (const char* p = e; *p; ) { hook_pcs.push_back(strtoul(p, (char**)&p, 16)); if (*p == ',') ++p; else break; }
     hook_pc = hook_pcs.empty() ? 0 : 1;
 }
+// DENPA_PROBE=<hex fn>:<hex a0>:<hex a1>:<hex a2>:<hex a3>:<f0>:<f1>[;...] (with DENPA_PROBE_FROM=<vblank>): calls those guest functions once from the running thread.
+// With DENPA_SHADOW=1 this shadow-verifies decompiled functions the normal run never reaches (the arguments must point at valid memory).
+struct ProbeCall { uint32_t fn, a[4]; float f[2]; bool done; bool deref[4]; };   // an argument written *<hex> is the word at that guest address
+static std::vector<ProbeCall> g_probes;
+static void probe_init() {
+    const char* e = getenv("DENPA_PROBE"); if (!e) return;
+    for (const char* p = e; *p; ) {
+        ProbeCall pc{}; char* q = (char*)p;
+        pc.fn = strtoul(q, &q, 16); for (int i = 0; i < 4 && *q == ':'; ++i) { char* t = q + 1; if (*t == '*') { pc.deref[i] = true; ++t; } pc.a[i] = strtoul(t, &q, 16); }
+        for (int i = 0; i < 2 && *q == ':'; ++i) pc.f[i] = (float)strtod(q + 1, &q);
+        g_probes.push_back(pc); p = q; if (*p == ';') ++p; else break;
+    }
+}
+static void probe_check(CPU& c) {
+    static const unsigned from = getenv("DENPA_PROBE_FROM") ? atoi(getenv("DENPA_PROBE_FROM")) : 0;
+    if (vblanks < from || c.pc < TEXT_BASE || c.pc >= TEXT_BASE + TEXT_CHUNKS * CHUNK_BYTES) return;
+    for (ProbeCall& p : g_probes) if (!p.done) {
+        p.done = true; CPU* prev = g_ov_cpu; g_ov_cpu = &c;
+        uint32_t av[4]; for (int i = 0; i < 4; ++i) av[i] = p.deref[i] ? LD32(p.a[i]) : p.a[i];
+        uint32_t r = guest_call(p.fn, av[0], av[1], av[2], av[3], p.f[0], p.f[1], 0, 0);
+        g_ov_cpu = prev; printf("[probe v%u] %08x(%08x %08x %08x %08x) -> %08x\n", vblanks, p.fn, p.a[0], p.a[1], p.a[2], p.a[3], r); fflush(stdout);
+    }
+}
 static void hook_check(CPU& c) {
     static const unsigned from = getenv("DENPA_HOOK_FROM") ? atoi(getenv("DENPA_HOOK_FROM")) : 0;
     static const unsigned maxn = getenv("DENPA_HOOK_MAX") ? atoi(getenv("DENPA_HOOK_MAX")) : 3000;
@@ -3038,7 +3061,7 @@ int main(int argc, char** argv) {
     Thread* main_t = spawn(entry_pc, 0, 0x10000000, 0x30);
     cur = main_t;
     DWORD start = GetTickCount();
-    hook_init();
+    hook_init(); probe_init();
     if (const char* e = getenv("DENPA_FPS_SCENE")) g_fps_extra_vt = strtoul(e, nullptr, 16);
     if (const char* e = getenv("DENPA_VWATCH")) g_watch_addr = strtoul(e, nullptr, 16);
     if (const char* e = getenv("DENPA_SKIP")) for (const char* q = e; *q; ) { g_skip_pcs.push_back(strtoul(q, (char**)&q, 16)); if (*q == ',') ++q; else break; }
@@ -3090,6 +3113,7 @@ int main(int argc, char** argv) {
                 LARGE_INTEGER pt0; if (prof_on) QueryPerformanceCounter(&pt0);
                 uint32_t entry_pc = c.pc;
                 if (hook_pc) hook_check(c);
+                if (!g_probes.empty()) probe_check(c);
                 if (c.pc == 0x10258c && g_fps_scene_vt && page_committed[c.r[0] >> 12]) { uint32_t sc = LD32(c.r[0]); g_scene_vt = sc && page_committed[sc >> 12] ? LD32(sc) : 0; }
                 if (c.pc == 0x10258c && getenv("DENPA_SCENE_LOG") && page_committed[c.r[0] >> 12]) { static uint32_t lastv = 0; uint32_t sc = LD32(c.r[0]); uint32_t vt = sc && page_committed[sc >> 12] ? LD32(sc) : 0; if (vt != lastv) { lastv = vt; printf("[scene v%u] manager %08x scene %08x vtable %08x\n", vblanks, c.r[0], sc, vt); } }
                 if (!g_skip_pcs.empty() && (vblanks & 1)) for (uint32_t f : g_skip_pcs) if (c.pc == f) { c.pc = c.r[14]; break; }   // DENPA_SKIP experiment
