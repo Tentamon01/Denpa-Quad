@@ -2683,6 +2683,31 @@ static void hook_check(CPU& c) {
     }
 }
 
+// A nested run (guest_call / shadow) blocked on a kernel object: keep the rest of the system going (other threads, vblank, DSP) until this thread can continue.
+static bool g_nested_blocked = false;       // set whenever a nested run had to wait (shadow verification cannot replay such a call)
+static void nested_wait() {
+    Thread* me = cur; g_nested_blocked = true;
+    for (uint64_t guard = 0; me->waiting && !poll_wait(me) && host_running; ++guard) {
+        if (guard > 200000000ull) { printf("nested wait did not finish\n"); fflush(stdout); break; }
+        Thread* best = nullptr;
+        for (Thread* t : threads) if (t != me && !t->done && poll_wait(t) && (!best || t->prio < best->prio)) best = t;
+        if (!best) { int64_t nxt = std::min<int64_t>(next_vblank, next_dsp_tick); for (Thread* t : threads) if (!t->done && t->wake >= 0) nxt = std::min(nxt, t->wake); now_ns = std::max(now_ns, nxt); }
+        if (now_ns >= next_vblank) { vblank(); next_vblank += 16666667; pace_vblank(); title_tick(); }
+        while (now_ns >= next_dsp_tick) { dsp_tick(); next_dsp_tick += 4888000; }
+        if (!best) continue;
+        cur = best; CPU& bc = best->cpu;
+        for (int burst = 0; burst < 4; ++burst) {
+            const uint64_t serial_before = svc_serial;
+            if (g_override_count && override_run(bc)) {}
+            else if (bc.pc & 1) thumb(bc);
+            else { uint32_t ci = (bc.pc - TEXT_BASE) / CHUNK_BYTES; if (bc.pc < TEXT_BASE || ci >= TEXT_CHUNKS) bad_pc(bc); CHUNKS[ci](bc); }
+            now_ns += 50;
+            if (svc_serial != serial_before || best->done || best->waiting || !host_running || now_ns >= next_vblank || now_ns >= next_dsp_tick) break;
+        }
+    }
+    cur = me;
+}
+
 struct CallRec { uint32_t addr, a0, a1, a2, a3, a4, a5; uint32_t f0, f1; bool operator==(const CallRec& o) const { return addr == o.addr && a0 == o.a0 && a1 == o.a1 && a2 == o.a2 && a3 == o.a3 && a4 == o.a4 && a5 == o.a5 && f0 == o.f0 && f1 == o.f1; } };
 static bool g_trace_calls = false; static std::vector<CallRec> g_call_trace;
 static uint32_t fbits(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
@@ -2697,6 +2722,7 @@ uint32_t guest_call(uint32_t addr, uint32_t a0, uint32_t a1, uint32_t a2, uint32
         else if (c.pc & 1) thumb(c);
         else { uint32_t ci = (c.pc - TEXT_BASE) / CHUNK_BYTES; if (c.pc < TEXT_BASE || ci >= TEXT_CHUNKS) bad_pc(c); CHUNKS[ci](c); }
         now_ns += 50;
+        if (cur->waiting) nested_wait();
     }
     const uint32_t ret = c.r[0]; c = saved; return ret;
 }
@@ -2706,7 +2732,7 @@ uint32_t guest_call(uint32_t addr, uint32_t a0, uint32_t a1, uint32_t a2, uint32
 // from the same state, and compare return value, callee-saved registers and every byte written. Timing-independent, so it proves the function exactly.
 // DENPA_SHADOW_EVERY=<n> checks every n-th call only (default 1), DENPA_SHADOW_MAX=<n> stops checking a function after n mismatches reports.
 bool shadow_enabled() { static const bool on = getenv("DENPA_SHADOW") != nullptr; return on; }
-struct ShadowStat { unsigned long long calls = 0, checked = 0, mem_bad = 0, reg_bad = 0, r0_bad = 0, call_bad = 0; };
+struct ShadowStat { unsigned long long calls = 0, checked = 0, mem_bad = 0, reg_bad = 0, r0_bad = 0, call_bad = 0, blocked = 0; };
 static std::map<std::string, ShadowStat> g_shadow_stats;
 static std::vector<uint32_t> shadow_pages() { std::vector<uint32_t> v; for (uint32_t p = 0; p < (1u << 20); ++p) if (page_committed[p]) v.push_back(p); return v; }
 static void shadow_snapshot(const std::vector<uint32_t>& pages, std::vector<uint8_t>& out) { out.resize(pages.size() * 4096); for (size_t i = 0; i < pages.size(); ++i) memcpy(&out[i * 4096], M + ((uint64_t)pages[i] << 12), 4096); }
@@ -2725,8 +2751,10 @@ void shadow_run(CPU& c, OverrideFn fn, const char* name, uint32_t addr) {
     if (every > 1 && (st.calls % every)) { fn(c); return; }
     ++st.checked;
     const CPU c0 = c; const int64_t ns0 = now_ns; const std::vector<uint32_t> pages = shadow_pages(); std::vector<uint8_t> base; shadow_snapshot(pages, base);
-    g_call_trace.clear(); g_trace_calls = true;
-    fn(c); g_trace_calls = false; const CPU c1 = c; std::map<uint32_t, uint8_t> w1; shadow_diff(pages, base, w1);
+    g_call_trace.clear(); g_trace_calls = true; g_nested_blocked = false;
+    fn(c); g_trace_calls = false;
+    // (if the override blocked on a kernel object, other threads ran meanwhile: that call cannot be restored and replayed)
+    if (g_nested_blocked) { ++st.blocked; c.r[14] = c0.r[14]; return; } const CPU c1 = c; std::map<uint32_t, uint8_t> w1; shadow_diff(pages, base, w1);
     const std::vector<CallRec> calls1 = g_call_trace; std::set<uint32_t> stub_addrs; for (auto& r : calls1) stub_addrs.insert(r.addr);
     std::vector<CallRec> calls2;
     static const uint32_t span = getenv("DENPA_SHADOW_SPAN") ? (uint32_t)strtoul(getenv("DENPA_SHADOW_SPAN"), nullptr, 16) : 0x600;
@@ -2740,6 +2768,7 @@ void shadow_run(CPU& c, OverrideFn fn, const char* name, uint32_t addr) {
         else if (c.pc & 1) thumb(c);
         else { uint32_t ci = (c.pc - TEXT_BASE) / CHUNK_BYTES; if (c.pc < TEXT_BASE || ci >= TEXT_CHUNKS) bad_pc(c); CHUNKS[ci](c); }
         now_ns += 50;
+        if (cur->waiting) nested_wait();
     }
     const CPU c2 = c; std::map<uint32_t, uint8_t> w2; shadow_diff(pages, base, w2);
     // the stack below the caller's sp is dead scratch space (the original pushes there, a C++ function does not): ignore it
@@ -2770,7 +2799,7 @@ void shadow_run(CPU& c, OverrideFn fn, const char* name, uint32_t addr) {
     if (c1.r[0] != c2.r[0]) { ++st.r0_bad; if (st.r0_bad <= maxrep) { printf("shadow note %s call %llu: r0 override %08x original %08x (a void function leaves r0 undefined)\n", name, st.calls, c1.r[0], c2.r[0]); fflush(stdout); } }
     c.pc = c0.r[14]; c.r[14] = c0.r[14];      // continue as if the function returned normally (memory and registers are the original's)
 }
-static struct ShadowReport { ~ShadowReport() { for (auto& kv : g_shadow_stats) printf("shadow %-28s %llu calls, %llu checked, %llu memory mismatches, %llu register mismatches, %llu call mismatches, %llu r0 differences\n", kv.first.c_str(), kv.second.calls, kv.second.checked, kv.second.mem_bad, kv.second.reg_bad, kv.second.call_bad, kv.second.r0_bad); } } g_shadow_report;
+static struct ShadowReport { ~ShadowReport() { for (auto& kv : g_shadow_stats) printf("shadow %-28s %llu calls, %llu checked, %llu memory mismatches, %llu register mismatches, %llu call mismatches, %llu r0 differences, %llu blocked (not verified)\n", kv.first.c_str(), kv.second.calls, kv.second.checked, kv.second.mem_bad, kv.second.reg_bad, kv.second.call_bad, kv.second.r0_bad, kv.second.blocked); } } g_shadow_report;
 
 static LONG WINAPI crash(EXCEPTION_POINTERS* e) {
     if (e->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && cur) {
