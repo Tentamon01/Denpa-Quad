@@ -16,7 +16,9 @@ def build():
     r2 = run(['powershell', '-NoProfile', '-File', 'build.ps1'], cwd='decomp')
     errs2 = [l for l in (r2.stdout + r2.stderr).split('\n') if re.search(r' error |LNK', l)]
     return errs + errs2
-env = dict(os.environ); env['SKIP'] = skip
+sk = 'build/batch_skip.txt'
+old = open(sk).read().split() if os.path.exists(sk) else []
+env = dict(os.environ); env['SKIP'] = ','.join([x for x in [skip] + old if x])
 if os.path.exists(out): os.remove(out)
 r = run([sys.executable, '-I', 'tools/autogen.py', '1', out, '--pick', str(count)], env=env); log(r.stdout.strip().split('\n')[-2] if r.stdout.strip() else r.stderr[-500:])
 errs = build()
@@ -30,6 +32,7 @@ for l in open(f'build/b{nnn}.log', encoding='utf-8', errors='replace'):
 good = [a for a, n in names if n in seen and seen[n][1] > 0 and not any(seen[n][2:])]
 bad = [(n, seen[n]) for a, n in names if n in seen and any(seen[n][2:])]
 never = [n for a, n in names if n not in seen or seen[n][1] == 0]
+open(sk, 'w').write(' '.join(sorted(set(old) | {n[4:] for n in never} | {n[4:] for n, _ in bad})))
 log(f'clean {len(good)} of {len(names)}; mismatching {bad}; never called {never}')
 if len(good) != len(names):
     if os.path.exists(out): os.remove(out)
