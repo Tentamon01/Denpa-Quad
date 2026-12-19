@@ -25,6 +25,18 @@ what = re.findall(r'^GFUNC\(0x([0-9a-f]+)', open(out, encoding='utf-8').read(), 
 if os.path.exists(out): os.remove(out)
 r = run([sys.executable, '-I', 'tools/autogen.py', '1', out] + what, env=env); log(r.stdout.strip().split('\n')[-2] if r.stdout.strip() else r.stderr[-500:])
 errs = build()
+for _ in range(8):                                             # functions that do not compile are dropped
+    lines = open(out, encoding='utf-8').read().split('\n'); nope = set()
+    for e in errs:
+        m = re.search(r'auto_%s\.cpp\((\d+)\)' % nnn, e)
+        if not m: continue
+        for k in range(int(m.group(1)) - 1, -1, -1):
+            g = re.match(r'GFUNC\(0x([0-9a-f]+)', lines[k])
+            if g: nope.add(g.group(1)); break
+    if not nope: break
+    log('does not compile:', *sorted(nope), '|', errs[0][-160:]); old += [x.upper() for x in nope]; open(sk, 'w').write(' '.join(sorted(set(old))))
+    rest = [a for a in re.findall(r'(?m)^GFUNC\(0x([0-9a-f]+)', '\n'.join(lines)) if a not in nope]
+    os.remove(out); run([sys.executable, '-I', 'tools/autogen.py', '1', out] + rest, env=env); errs = build()
 if errs: log('BUILD ERRORS', *errs[:8]); sys.exit(1)
 names = re.findall(r'GFUNC\(0x([0-9a-f]+), (?:u32|float), (sub_[0-9A-F]+)', open(out, encoding='utf-8').read())
 crashed = []

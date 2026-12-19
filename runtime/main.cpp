@@ -2762,14 +2762,17 @@ static void nested_wait() {
     cur = me;
 }
 
-struct CallRec { uint32_t addr, a0, a1, a2, a3, a4, a5; uint32_t f0, f1; bool operator==(const CallRec& o) const { return addr == o.addr && a0 == o.a0 && a1 == o.a1 && a2 == o.a2 && a3 == o.a3 && a4 == o.a4 && a5 == o.a5 && f0 == o.f0 && f1 == o.f1; } };
+struct CallRec { uint32_t addr, a0, a1, a2, a3, a4, a5; uint32_t f0, f1; uint32_t x[12] = {};   // x: f2..f7, a6..a11
+    bool operator==(const CallRec& o) const { return addr == o.addr && a0 == o.a0 && a1 == o.a1 && a2 == o.a2 && a3 == o.a3 && a4 == o.a4 && a5 == o.a5 && f0 == o.f0 && f1 == o.f1; } };
 static bool g_trace_calls = false; static std::vector<CallRec> g_call_trace;
 static uint32_t fbits(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
-uint32_t guest_call(uint32_t addr, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, float f0, float f1, uint32_t a4, uint32_t a5) {
+static float g_call_s0 = 0.0f;
+uint32_t guest_call(uint32_t addr, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, float f0, float f1, uint32_t a4, uint32_t a5, float f2, float f3, uint32_t a6, uint32_t a7, float f4, float f5, uint32_t a8, uint32_t a9, float f6, float f7, uint32_t a10, uint32_t a11) {
     CPU& c = *g_ov_cpu;
-    if (g_trace_calls) g_call_trace.push_back({addr, a0, a1, a2, a3, a4, a5, fbits(f0), fbits(f1)}); const CPU saved = c; const uint32_t SENTINEL = 0xFFFF0000u;
+    if (g_trace_calls) g_call_trace.push_back({addr, a0, a1, a2, a3, a4, a5, fbits(f0), fbits(f1), {fbits(f2), fbits(f3), fbits(f4), fbits(f5), fbits(f6), fbits(f7), a6, a7, a8, a9, a10, a11}}); const CPU saved = c; const uint32_t SENTINEL = 0xFFFF0000u;
     c.r[0] = a0; c.r[1] = a1; c.r[2] = a2; c.r[3] = a3; c.s.f[0] = f0; c.s.f[1] = f1; c.r[14] = SENTINEL; c.pc = addr;
-    c.r[13] -= 8; ST32(c.r[13], a4); ST32(c.r[13] + 4, a5);
+    { const float fx[6] = {f2, f3, f4, f5, f6, f7}; for (int i = 0; i < 6; ++i) c.s.f[2 + i] = fx[i]; }
+    { const uint32_t ax[8] = {a4, a5, a6, a7, a8, a9, a10, a11}; c.r[13] -= 32; for (int i = 0; i < 8; ++i) ST32(c.r[13] + 4 * i, ax[i]); }
     for (uint64_t guard = 0; c.pc != SENTINEL; ++guard) {
         if (guard > 400000000ull) { printf("guest_call %08x did not return\n", addr); fflush(stdout); break; }
         if (g_override_count && override_run(c)) {}
@@ -2778,7 +2781,10 @@ uint32_t guest_call(uint32_t addr, uint32_t a0, uint32_t a1, uint32_t a2, uint32
         now_ns += 50;
         if (cur->waiting) nested_wait();
     }
-    const uint32_t ret = c.r[0]; c = saved; return ret;
+    const uint32_t ret = c.r[0]; const float s0 = c.s.f[0]; c = saved; g_call_s0 = s0; return ret;
+}
+float guest_callf(uint32_t addr, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, float f0, float f1, uint32_t a4, uint32_t a5, float f2, float f3, uint32_t a6, uint32_t a7, float f4, float f5, uint32_t a8, uint32_t a9, float f6, float f7, uint32_t a10, uint32_t a11) {
+    guest_call(addr, a0, a1, a2, a3, f0, f1, a4, a5, f2, f3, a6, a7, f4, f5, a8, a9, f6, f7, a10, a11); return g_call_s0;
 }
 
 // ---- shadow verification of overrides (DENPA_SHADOW=1) ---------------------------------------------------------------------------
@@ -2841,7 +2847,7 @@ void shadow_run(CPU& c, OverrideFn fn, const char* name, uint32_t addr) {
     const uint32_t SENT = 0xFFFF0000u; c.r[14] = SENT; g_ov_skip_once = addr;
     for (uint64_t guard = 0; c.pc != SENT; ++guard) {
         if (guard > 400000000ull) { printf("shadow: %s original did not return\n", name); break; }
-        if (stub_addrs.count(c.pc) && ((c.r[14] - 4 >= addr && c.r[14] - 4 < addr + span) || c.r[13] == c0.r[13])) calls2.push_back({c.pc, c.r[0], c.r[1], c.r[2], c.r[3], LD32(c.r[13]), LD32(c.r[13] + 4), fbits(c.s.f[0]), fbits(c.s.f[1])});
+        if (stub_addrs.count(c.pc) && ((c.r[14] - 4 >= addr && c.r[14] - 4 < addr + span) || c.r[13] == c0.r[13])) { CallRec rec{c.pc, c.r[0], c.r[1], c.r[2], c.r[3], LD32(c.r[13]), LD32(c.r[13] + 4), fbits(c.s.f[0]), fbits(c.s.f[1])}; for (int i = 0; i < 6; ++i) { rec.x[i] = fbits(c.s.f[2 + i]); if (c.r[13] + 12 + 4 * i < 0x10000000u) rec.x[6 + i] = LD32(c.r[13] + 8 + 4 * i); } calls2.push_back(rec); }
         if (g_override_count && override_run(c)) {}
         else if (c.pc & 1) thumb(c);
         else { uint32_t ci = (c.pc - TEXT_BASE) / CHUNK_BYTES; if (c.pc < TEXT_BASE || ci >= TEXT_CHUNKS) bad_pc(c); CHUNKS[ci](c); }
@@ -2866,7 +2872,8 @@ void shadow_run(CPU& c, OverrideFn fn, const char* name, uint32_t addr) {
         const CallRec &x = calls1n[i], &y = calls2n[i]; const bool stk = x.a4 | x.a5, fl = x.f0 | x.f1;
         auto instack = [](uint32_t v) { return v >= 0x0f000000u && v < 0x10000000u; };   // both point into the stack (a local passed by address): the frames differ by design
         auto diff = [&](uint32_t a, uint32_t b) { return a != 0 && a != b && !(instack(a) && instack(b)); };   // an argument the override left at 0 is 'not passed': the original may leave anything there
-        if (x.addr != y.addr || diff(x.a0, y.a0) || diff(x.a1, y.a1) || diff(x.a2, y.a2) || diff(x.a3, y.a3) || (stk && (diff(x.a4, y.a4) || diff(x.a5, y.a5))) || (fl && (diff(x.f0, y.f0) || diff(x.f1, y.f1)))) { calls_ok = false; bad_call = i; }
+        bool ext = false; for (int k = 0; k < 12; ++k) ext |= diff(x.x[k], y.x[k]);
+        if (ext || x.addr != y.addr || diff(x.a0, y.a0) || diff(x.a1, y.a1) || diff(x.a2, y.a2) || diff(x.a3, y.a3) || (stk && (diff(x.a4, y.a4) || diff(x.a5, y.a5))) || (fl && (diff(x.f0, y.f0) || diff(x.f1, y.f1)))) { calls_ok = false; bad_call = i; }
     }
     if (!calls_ok) { ++st.call_bad; if (st.call_bad <= maxrep) { printf("SHADOW MISMATCH %s call %llu (calls to other functions): override made %zu, original %zu\n", name, st.calls, calls1n.size(), calls2n.size());
         for (size_t i = bad_call; i < std::min(calls1n.size(), calls2n.size()) && i < bad_call + 1; ++i) { const CallRec &x = calls1n[i], &y = calls2n[i]; printf("   #%zu override %06x(%x %x %x %x | %x %x) original %06x(%x %x %x %x | %x %x)\n", i, x.addr, x.a0, x.a1, x.a2, x.a3, x.a4, x.a5, y.addr, y.a0, y.a1, y.a2, y.a3, y.a4, y.a5); }

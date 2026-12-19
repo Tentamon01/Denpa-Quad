@@ -11,7 +11,8 @@ bool shadow_enabled();
 void shadow_run(CPU& c, OverrideFn fn, const char* name, uint32_t addr);   // DENPA_SHADOW=1: run override and original from the same state and compare
 extern CPU* g_ov_cpu;                      // the CPU an override is running on
 // Run translated guest code from inside an override and return r0 (for callees not decompiled yet). Do not use for code that blocks or waits.
-uint32_t guest_call(uint32_t addr, uint32_t a0 = 0, uint32_t a1 = 0, uint32_t a2 = 0, uint32_t a3 = 0, float f0 = 0.0f, float f1 = 0.0f, uint32_t a4 = 0, uint32_t a5 = 0);   // f0/f1 go in s0/s1 (hard-float convention); a4/a5 on the stack
+uint32_t guest_call(uint32_t addr, uint32_t a0 = 0, uint32_t a1 = 0, uint32_t a2 = 0, uint32_t a3 = 0, float f0 = 0.0f, float f1 = 0.0f, uint32_t a4 = 0, uint32_t a5 = 0, float f2 = 0.0f, float f3 = 0.0f, uint32_t a6 = 0, uint32_t a7 = 0, float f4 = 0.0f, float f5 = 0.0f, uint32_t a8 = 0, uint32_t a9 = 0, float f6 = 0.0f, float f7 = 0.0f, uint32_t a10 = 0, uint32_t a11 = 0);   // f0.. go in s0.. (hard-float convention); a4.. on the stack
+float guest_callf(uint32_t addr, uint32_t a0 = 0, uint32_t a1 = 0, uint32_t a2 = 0, uint32_t a3 = 0, float f0 = 0.0f, float f1 = 0.0f, uint32_t a4 = 0, uint32_t a5 = 0, float f2 = 0.0f, float f3 = 0.0f, uint32_t a6 = 0, uint32_t a7 = 0, float f4 = 0.0f, float f5 = 0.0f, uint32_t a8 = 0, uint32_t a9 = 0, float f6 = 0.0f, float f7 = 0.0f, uint32_t a10 = 0, uint32_t a11 = 0);   // the same for a function that returns a float (s0)
 // DECOMP(0x20d830, FrameRateIs60) { ... DECOMP_RETURN; }  : the function body gets the CPU state: arguments in c.r[0..3], result in c.r[0]
 #define DECOMP(addr, name) static void name(CPU& c); \
     static struct name##_registrar { name##_registrar() { override_register(addr, name, #name); } } name##_instance; \

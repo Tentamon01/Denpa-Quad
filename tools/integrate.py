@@ -25,5 +25,12 @@ def hunt():
     return False
 good = hunt()                                  # short runs first (boot), then the long one: title and menu
 if good: limit, need = '60', 2000; good = hunt()
+# the picture must be one the original draws: frame 420 equals one of the original's frames 416..424 byte for byte (C++ code takes no emulated time, so the game can be a frame ahead)
+def ref(v):
+    f = f'build/fo_{v}'
+    if not os.path.exists(f): subprocess.run(['powershell', '-NoProfile', '-Command', f'$env:LIMIT="12"; $env:VB="{v}"; $env:ONLY=""; & .\\build\\ab3v.ps1 fo_{v} 1'], capture_output=True)
+    return open(f, 'rb').read()
+if good:
+    pic = open('build/bis', 'rb').read(); same = [v for v in range(416, 425) if ref(v) == pic]; print('frame 420 equals original frame:', same or 'NONE'); good = bool(same)
 print('long run:', 'ok' if good else 'FAILS')
 print('bad:', ','.join(b[4:] for b in bad) or 'none', 'of', len(names))
