@@ -42,6 +42,11 @@ def main():
         if set(re.findall(r'goto (L_[0-9a-f]+);', t)) - set(re.findall(r'^\s*(L_[0-9a-f]+):', t, re.M)):
             print(f'skip {a:06x}: jumps outside the function'); continue
         if re.search(r'\bcarry\b', t): print(f'skip {a:06x}: carry'); continue
+        if re.search(r'\br1[45]\b', t): print(f'skip {a:06x}: uses lr/pc as data'); continue
+        fm = re.search(r'local frame of (\d+) bytes', t)
+        if fm:
+            fsz = int(fm.group(1)); offs = [int(x, 0) for x in re.findall(r'\bfr \+ (0x[0-9a-f]+|\d+)', t)]
+            if fsz == 0 or any(o >= fsz for o in offs) or re.search(r'\bfr -', t): print(f'skip {a:06x}: reads the stack arguments of its caller'); continue
         m = re.search(r'^u32 (sub_[0-9A-F]+)\(([^)]*)\) \{', t, re.M)
         t = t.replace(m.group(0), f'GFUNC(0x{a:06x}, u32, {m.group(1)}, ({m.group(2)})) {{')
         t = re.sub(r'^// DRAFT of .*\n', f'// 0x{a:06x}: machine-generated draft\n', t)

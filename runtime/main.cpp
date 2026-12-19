@@ -2835,7 +2835,8 @@ void shadow_run(CPU& c, OverrideFn fn, const char* name, uint32_t addr) {
     bool calls_ok = calls1.size() == calls2.size(); size_t bad_call = 0;
     for (size_t i = 0; calls_ok && i < calls1.size(); ++i) {
         const CallRec &x = calls1[i], &y = calls2[i]; const bool stk = x.a4 | x.a5, fl = x.f0 | x.f1;
-        auto diff = [](uint32_t a, uint32_t b) { return a != 0 && a != b; };   // an argument the override left at 0 is 'not passed': the original may leave anything there
+        auto instack = [](uint32_t v) { return v >= 0x0f000000u && v < 0x10000000u; };   // both point into the stack (a local passed by address): the frames differ by design
+        auto diff = [&](uint32_t a, uint32_t b) { return a != 0 && a != b && !(instack(a) && instack(b)); };   // an argument the override left at 0 is 'not passed': the original may leave anything there
         if (x.addr != y.addr || diff(x.a0, y.a0) || diff(x.a1, y.a1) || diff(x.a2, y.a2) || diff(x.a3, y.a3) || (stk && (diff(x.a4, y.a4) || diff(x.a5, y.a5))) || (fl && (diff(x.f0, y.f0) || diff(x.f1, y.f1)))) { calls_ok = false; bad_call = i; }
     }
     if (!calls_ok) { ++st.call_bad; if (st.call_bad <= maxrep) { printf("SHADOW MISMATCH %s call %llu (calls to other functions): override made %zu, original %zu\n", name, st.calls, calls1.size(), calls2.size());
