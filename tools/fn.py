@@ -2,7 +2,7 @@
 Ends each function at its last return before the next call target (using build/g1ins.pkl, made by tools/mkins.py)."""
 import sys, pickle, bisect, re, struct
 ins = pickle.load(open('build/g1ins.pkl', 'rb')); addr = [a for a, _, _ in ins]
-starts = sorted({int(o[1:], 16) for a, m, o in ins if m.startswith('bl') and o.startswith('#')})
+starts = sorted({int(o[1:], 16) for a, m, o in ins if (m=='bl' or (len(m)==4 and m.startswith('bl'))) and o.startswith('#')})
 d = open(f'extracted/{sys.argv[1]}/code.bin', 'rb').read(); base = 0x100000
 def note(a, m, o):
     mm = re.match(r'(r\d+|sb|sl|fp|ip), \[pc, #(-?0x[0-9a-f]+)\]$', o)
