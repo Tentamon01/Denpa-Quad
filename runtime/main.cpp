@@ -2825,6 +2825,7 @@ void shadow_run(CPU& c, OverrideFn fn, const char* name, uint32_t addr) {
     const bool check = depth ? false : every ? st.calls % every == 0 : (st.calls <= first || st.calls >= st.next);
     if (!check) { g_ov_skip_once = addr; return; }          // not checked: the caller dispatches the original
     if (st.calls >= first) st.next = st.calls + st.calls / 12 + 1;
+    fprintf(stderr, "check %s\n", name); fflush(stderr);       // (the last line names the function if the run dies)
     ++st.checked; struct Depth { Depth() { ++depth; } ~Depth() { --depth; } } in_check;
     const CPU c0 = c; const int64_t ns0 = now_ns; const auto ranges = shadow_ranges(); shadow_sync(ranges);
     g_call_trace.clear(); g_trace_calls = true; g_nested_blocked = false;
