@@ -43,6 +43,7 @@ class E:
             if op in ('+', '-', '*', '&', '|', '^', '<<', '>>', '/', '%', '==', '!=', '<', '>', '<=', '>=', '&&', '||'):
                 t = f'{x[0]} {op} {x[1]}'; return t if top else f'({t})'
             if op == 'sar': return f'(u32)((s32){x[0]} >> {x[1]})'
+            if op in ('lslr', 'lsrr', 'asrr'): return f'{op}({x[0]}, {x[1]})'
             if op == 'not': return f'~{x[0]}'
             if op == 'neg': return f'-{x[0]}'
             if op == '!': return f'!{x[0]}'
@@ -62,8 +63,8 @@ class E:
             if op == 'u2f': return f'u2f({x[0]})'
             if op == 'cvt_f_s': return f'(float)(s32){x[0]}'
             if op == 'cvt_f_u': return f'(float){x[0]}'
-            if op == 'cvt_s_f': return f'(u32)(s32){x[0]}'
-            if op == 'cvt_u_f': return f'(u32){x[0]}'
+            if op == 'cvt_s_f': return f'ftos({x[0]})'
+            if op == 'cvt_u_f': return f'ftou({x[0]})'
             if op == 'fsqrt': return f'sqrtf({x[0]})'
             if op == 'fabs': return f'fabsf({x[0]})'
             if op == 'fneg': return f'-{x[0]}'
@@ -120,6 +121,86 @@ def read_code(game):
 
 def word(code, a): return struct.unpack_from('<I', code, a - BASE)[0]
 
+def _is_call(m): return m == 'bl' or (len(m) == 4 and m.startswith('bl'))
+_retf = {}
+def float_returns(game):
+    """functions whose s0 is read by a caller after the call"""
+    return _result_regs(game)[0]
+def wide_returns(game):
+    """functions whose r1 is read by a caller after the call (64-bit results)"""
+    return _result_regs(game)[1]
+def _result_regs(game):
+    if game in _retf: return _retf[game]
+    import pickle, bisect
+    ins = pickle.load(open(f'build/g{game}ins.pkl', 'rb')); at = {a: (m, o) for a, m, o in ins}
+    starts = sorted({int(o[1:], 16) for a, m, o in ins if _is_call(m) and o.startswith('#')}); ss = set(starts)
+    owner = lambda a: starts[bisect.bisect_right(starts, a) - 1]
+    def toks(t): return re.findall(r'[a-z]+\d*', t)
+    def scan(a0, reg):
+        """'read' / None / set of functions whose own callers decide"""
+        dep = set(); todo = [(a0, 0)]; seen = set()
+        while todo:
+            a, d = todo.pop()
+            while d < 40 and a in at and a not in seen:
+                seen.add(a); m, o = at[a]; d += 1
+                if m.startswith('b') and not m.startswith(('bic', 'bfi', 'bfc', 'bkpt')):
+                    if _is_call(m) or m.startswith('blx'): break
+                    if m.startswith('bx'):
+                        dep.add(owner(a0 - 4))
+                        if m == 'bx': break
+                        a += 4; continue
+                    if not o.startswith('#'): break
+                    t = int(o[1:], 16)
+                    if t in ss and m == 'b': break
+                    if m == 'b': a = t; continue
+                    todo.append((t, d)); a += 4; continue
+                if m.startswith(('pop', 'ldm')) and 'pc' in o:
+                    dep.add(owner(a0 - 4))
+                    if m in ('pop', 'ldm'): break
+                    a += 4; continue
+                parts = o.split(',', 1); first = parts[0].strip(' {}!'); rest = parts[1] if len(parts) > 1 else ''
+                store = m.startswith(('str', 'stm', 'push', 'vstr', 'vstm', 'vpush', 'cmp', 'cmn', 'tst', 'teq', 'vcmp', 'vmla', 'vmls', 'vnml'))
+                regs = set(toks(o)) if store else set(toks(rest))
+                if reg[0] == 's' and any(x == 'd0' for x in toks(o)): break
+                if '-' in o and m.startswith(('push', 'stm')): pass
+                if reg in regs: return 'read'
+                if first == reg and not store: break
+                if reg == 'r1' and m.startswith(('ldm', 'ldrd')) and 'r1' in toks(o): break
+                a += 4
+        return dep
+    out = []
+    for reg in ('s0', 'r1', 'r0'):
+        votes = collections.defaultdict(lambda: [0, 0]); deps = collections.defaultdict(set)      # per function: call sites that read the register / that do not; callers that just return it
+        for a, m, o in ins:
+            if not o.startswith('#'): continue
+            if _is_call(m):
+                f = int(o[1:], 16); r = scan(a + 4, reg)
+                if r == 'read': votes[f][0] += 1
+                elif r: deps[f] |= r
+                else: votes[f][1] += 1
+            elif m == 'b' and int(o[1:], 16) in ss and owner(a) != int(o[1:], 16): deps[int(o[1:], 16)].add(owner(a))
+        read = {f for f, (y, n) in votes.items() if y and y >= n}                                # (a stray read after a call that does not return has no majority)
+        changed = True
+        while changed:                                                                           # no site decides: the callers that pass the value on do
+            changed = False
+            for f, qs in deps.items():
+                if f not in read and f not in votes and any(q in read for q in qs): read.add(f); changed = True
+        out.append(read)
+    # a float result needs code that produces s0 (or a float-returning callee), and no caller that takes the result from r0
+    sets0 = set(); calls = collections.defaultdict(set)
+    for a, m, o in ins:
+        if m.startswith('v') and not m.startswith(('vstr', 'vstm', 'vpush', 'vcmp', 'vmrs')) and re.match(r'\{?s0\b|\{?d0\b|[a-z]\w*!?, \{s0\b', o): sets0.add(owner(a))
+        elif o.startswith('#') and (_is_call(m) or m == 'b') and int(o[1:], 16) in ss: calls[owner(a)].add(int(o[1:], 16))
+    s0read, r1read, r0read = out; good = {f for f in s0read if f in sets0}; changed = True
+    while changed:
+        changed = False
+        for f in s0read:
+            if f not in good and calls[f] & good: good.add(f); changed = True
+    _retf[game] = (good - r0read, r1read, (s0read - good) | (good & r0read)); return _retf[game]
+def unclear_returns(game):
+    """functions where the callers do not settle whether the result is in r0 or s0"""
+    return _result_regs(game)[2]
+
 # ------------------------------------------------------------------ discovery
 RET_MNEM = ('pop', 'ldm', 'ldmia', 'ldmib', 'ldmda', 'ldmdb')
 
@@ -175,7 +256,7 @@ def cond_expr(cc, fl):
     """boolean expression for condition code `cc` given the flag state `fl` = (kind, a, b)"""
     if cc in (ARM_CC_AL, 0): return None
     n = CC_NAMES.get(cc)
-    if fl is None: return E('raw', f'/*flags?*/ {n}_unknown()')
+    if fl is None: return E('raw', f'/*unsupported: flags of an earlier block*/ false')
     kind, a, b = fl
     if kind == 'cmp':
         d = {'eq': O('==', a, b), 'ne': O('!=', a, b), 'hs': O('>=', a, b), 'lo': O('<', a, b), 'hi': O('>', a, b), 'ls': O('<=', a, b),
@@ -184,15 +265,15 @@ def cond_expr(cc, fl):
     elif kind in ('res', 'tst', 'teq', 'cmn'):
         x = a if kind == 'res' else {'tst': O('&', a, b), 'teq': O('^', a, b), 'cmn': O('+', a, b)}[kind]
         d = {'eq': O('==', x, C(0)), 'ne': O('!=', x, C(0)), 'mi': O('sneg', x), 'pl': O('!', O('sneg', x)),
-             'ge': O('sge', x, C(0)), 'lt': O('slt', x, C(0)), 'gt': O('sgt', x, C(0)), 'le': O('sle', x, C(0)),
-             'hi': O('!=', x, C(0)), 'ls': O('==', x, C(0))}            # hi/ls after a logical result: C is not tracked (treated as C set)
+             'ge': O('sge', x, C(0)), 'lt': O('slt', x, C(0)), 'gt': O('sgt', x, C(0)), 'le': O('sle', x, C(0)),}            # (hs/lo/hi/ls after a logical result need the shifter carry: unsupported)
         if kind == 'cmn': d.update({'hs': O('<', O('+', a, b), a), 'lo': O('>=', O('+', a, b), a)})
     elif kind == 'add':
         x = O('+', a, b)
         d = {'eq': O('==', x, C(0)), 'ne': O('!=', x, C(0)), 'mi': O('sneg', x), 'pl': O('!', O('sneg', x)), 'hs': O('<', x, a), 'lo': O('>=', x, a)}
     elif kind == 'fcmp':
-        d = {'eq': O('==', a, b), 'ne': O('!=', a, b), 'hs': O('>=', a, b), 'lo': O('<', a, b), 'mi': O('<', a, b), 'pl': O('>=', a, b),
-             'hi': O('>', a, b), 'ls': O('<=', a, b), 'ge': O('>=', a, b), 'lt': O('<', a, b), 'gt': O('>', a, b), 'le': O('<=', a, b)}
+        lt, le, ge, gt = (O(x, a, b, ty='fc') for x in ('<', '<=', '>=', '>'))          # (unordered operands: hs, pl, hi, lt, le, ne are true)
+        d = {'eq': O('==', a, b, ty='fc'), 'ne': O('!=', a, b, ty='fc'), 'hs': O('!', lt), 'pl': O('!', lt), 'lo': lt, 'mi': lt,
+             'hi': O('!', le), 'ls': le, 'ge': ge, 'lt': O('!', ge), 'gt': gt, 'le': O('!', gt)}
     else: d = {}
     e = d.get(n)
     return e if e is not None else E('raw', f'/*unsupported condition {n} after {kind}*/ false')
@@ -200,7 +281,7 @@ def cond_expr(cc, fl):
 def negate(e):
     if e.k == 'op':
         inv = {'==': '!=', '!=': '==', '<': '>=', '>=': '<', '>': '<=', '<=': '>'}
-        if e.a in inv: return O(inv[e.a], *e.args)
+        if e.a in inv and (e.ty != 'fc' or e.a in ('==', '!=')): return O(inv[e.a], *e.args)
         sinv = {'slt': 'sge', 'sge': 'slt', 'sgt': 'sle', 'sle': 'sgt'}
         if e.a in sinv: return O(sinv[e.a], *e.args)
         if e.a == '!': return e.args[0]
@@ -215,7 +296,7 @@ class Func:
         s.game = game; s.start = start; s.code = read_code(game); s.known = load_known(game)
         s.name = name or f'fn_{start:06x}'; s.ntemp = 0; s.temps = []; s.warn = []
         s.insns, s.end = discover(s.code, start, s.starts())
-        s.frame_size = 0; s.uses_frame = False; s.spd = {start: 0}; s.tdefs = {}; s.nparams = 0; s.stk = {}
+        s.frame_size = 0; s.uses_frame = False; s.spd = {start: 0}; s.tdefs = {}; s.nparams = 0; s.stk = {}; s.retf = float_returns(game); s.returns_float = start in s.retf
 
     def starts(s):
         import pickle, bisect
@@ -312,7 +393,7 @@ def u2f(e):
 class Lift:
     """lifts one block: statements in St form, registers as expressions over the block-entry values"""
     def __init__(s, fn, blk, fl_in):
-        s.fn, s.b = fn, blk; s.env = {}; s.st = []; s.fl = fl_in; s.addr = 0; s.cond = None; s.call_clobber = set(); s.reads = set(); s.writes = set()
+        s.fn, s.b = fn, blk; s.env = {}; s.st = []; s.fl = fl_in; s.addr = 0; s.cond = None; s.call_clobber = set(); s.reads = set(); s.writes = set(); s.entry_reads = set(); s.fwritten = set()
         s.defined_since_call = set(); s.ret = None; s.exit = None
 
     # -- registers
@@ -320,12 +401,14 @@ class Lift:
         s.reads.add(('r', n))
         if n == 15: return C(s.addr + 8)
         if n == 13: return O('+', T('fr'), C(s.fn.frame_size + s.fn.spd.get(s.addr, 0))) if s.fn.frame_size or s.fn.spd.get(s.addr, 0) else T('fr')
+        if ('r', n) not in s.env: s.entry_reads.add(('r', n))
         return s.env.get(('r', n), E('r', n))
     def wr(s, n, e):
         s.env[('r', n)] = e; s.defined_since_call.add(('r', n)); s.writes.add(('r', n))
     def rf(s, n):
+        if ('s', n) not in s.env: s.entry_reads.add(('s', n))
         s.reads.add(('s', n)); return s.env.get(('s', n), E('s', n, ty='f'))
-    def wf(s, n, e): s.env[('s', n)] = e; s.defined_since_call.add(('s', n)); s.writes.add(('s', n))
+    def wf(s, n, e): s.env[('s', n)] = e; s.defined_since_call.add(('s', n)); s.writes.add(('s', n)); s.fwritten.add(n)
 
     def emit(s, text, tdef=None, barrier=True):
         if s.cond is not None: text = f'if ({s.cond.render()}) {{ {text} }}'
@@ -344,12 +427,12 @@ class Lift:
         st, sv = op.shift.type, op.shift.value
         if st == 0: return v
         if st == ARM_SFT_LSL: return simp('<<', v, C(sv))
-        if st == ARM_SFT_LSR: return simp('>>', v, C(sv))
-        if st == ARM_SFT_ASR: return O('sar', v, C(sv))
+        if st == ARM_SFT_LSR: return simp('>>', v, C(sv)) if sv < 32 else C(0)
+        if st == ARM_SFT_ASR: return O('sar', v, C(min(sv, 31)))
         if st == ARM_SFT_ROR: return O('ror', v, C(sv))
         if st == ARM_SFT_RRX: return E('raw', f'rrx({v.render()})')
         sh = s.rd(REGN[sv])
-        return {ARM_SFT_LSL_REG: O('<<', v, sh), ARM_SFT_LSR_REG: O('>>', v, sh), ARM_SFT_ASR_REG: O('sar', v, sh), ARM_SFT_ROR_REG: O('ror', v, sh)}.get(st, E('raw', '/*shift?*/0'))
+        return {ARM_SFT_LSL_REG: O('lslr', v, sh), ARM_SFT_LSR_REG: O('lsrr', v, sh), ARM_SFT_ASR_REG: O('asrr', v, sh), ARM_SFT_ROR_REG: O('ror', v, sh)}.get(st, E('raw', '/*shift?*/0'))
 
     def memaddr(s, i, op):
         m = op.mem; base = s.rd(REGN[m.base]) if m.base else C(0)
@@ -381,11 +464,16 @@ class Lift:
             v = s.env.get(('r', n))
             if v is not None and v.k == 'raw' and 'clobbered' in v.a: continue
             if ('r', n) in s.defined_since_call or (n < nint_hint and (v is None or (v.k == 'r' and v.a == n))): k = n + 1
-        return [s.rd(n) for n in range(k)]
+        return [s.peek(n) for n in range(k)]
+    def peek(s, n):
+        v = s.env.get(('r', n), E('r', n)); return C(0) if v.k == 'raw' and 'clobbered' in v.a else v
 
     def do_call(s, target, i, indirect=None):
         fn = s.fn; t = target
         known = fn.known.get(t) if t is not None else None
+        auto = known is not None and known[0].startswith('sub_'); kret = known[2] if known else 'u32'
+        if auto: known = None                                   # a machine-generated function: r0..r3, f0
+        if t is not None and t in fn.retf and kret != 'float': fn.warn.append(f'{s.addr:06x} unsupported call of {t:06x}: returns a float')
         if t is not None:
             name = known[0] if known else f'sub_{t:06X}'
             params = known[1] if known else None
@@ -395,14 +483,17 @@ class Lift:
             args = s.call_args(plist, fn.nparams)
             fargs = []
             if plist is None:
-                for n in range(2):
-                    if ('s', n) in s.defined_since_call: fargs.append(s.rf(n))
-                if fargs: args = args + [f for f in fargs]
+                top = max([n + 1 for n in s.fwritten if n < 16], default=0)
+                if top > (1 if auto else 2): fn.warn.append(f'{s.addr:06x} unsupported call with {top} float arguments')
+                fargs = [s.rf(n) if n in s.fwritten else F(0.0) for n in range(min(top, 2))]
+                if fargs: args = args + [C(0)] * (4 - len(args)) + fargs
             ret = known[2] if known else 'u32'
             cur = fn.frame_size + fn.spd.get(s.addr, 0)
             if known is None and (cur in fn.stk or cur + 4 in fn.stk):                      # arguments 5 and 6 were stored at the stack pointer
+                if auto: fn.warn.append(f'{s.addr:06x} unsupported stack arguments')
                 while len(args) < 4: args.append(C(0))
-                args += [F(0.0), F(0.0), E('raw', f'*G<u32>(fr + {cur})'), E('raw', f'*G<u32>(fr + {cur + 4})')]
+                while len(args) < 6: args.append(F(0.0))
+                args += [ E('raw', f'*G<u32>(fr + {cur})'), E('raw', f'*G<u32>(fr + {cur + 4})')]
             argtext = ', '.join(a.render() for a in args)
             if ret in ('void',):
                 s.emit(f'{name}({argtext});'); res = None
@@ -413,6 +504,7 @@ class Lift:
         else:                                              # indirect call through a register: virtual call or function pointer
             e = indirect
             vc = fn.match_vcall(e)
+            if any(n < 16 for n in s.fwritten): fn.warn.append(f'{s.addr:06x} unsupported virtual call with float arguments')
             args = s.call_args(None, 0)
             while args and args[-1] is e: args.pop()
             args = [a for a in args]
@@ -423,11 +515,14 @@ class Lift:
             else:
                 tn = s.temp(); s.emit(f'{tn} = fcall({e.render()}' + ''.join(', ' + a.render() for a in args) + ');', tn); res = ('r', T(tn))
         # r0 is the result, r1-r3 and r12 are scratch afterwards
-        for n in (0, 1, 2, 3, 12): s.env[('r', n)] = E('raw', f'/*r{n} clobbered by the call*/0') if n else E('raw', '0'); s.writes.add(('r', n))
+        for n in (0, 1, 2, 3, 12): s.env[('r', n)] = E('raw', f'/*r{n} clobbered by the call*/0'); s.writes.add(('r', n))
         if res and res[0] == 'r': s.env[('r', 0)] = res[1]
         if res and res[0] == 'f': s.env[('s', 0)] = res[1]
         s.defined_since_call = {('r', 0)}
-        for n in range(16): s.env.pop(('s', n), None) if n > 0 and res and res[0] == 'f' else None
+        for n in range(16):
+            if n or not (res and res[0] == 'f'): s.env[('s', n)] = E('raw', f'/*s{n} clobbered by the call*/0', ty='f')
+            s.writes.add(('s', n))
+        s.fwritten = set()
 
     def ld(s, ty, addr, signed=False):
         tn = s.temp()
@@ -501,6 +596,7 @@ class Lift:
             if b is None: r = a                                                            # lsl rd, rm, #n arrives as one shifted operand
             else:
                 f = {ARM_INS_LSL: '<<', ARM_INS_LSR: '>>', ARM_INS_ASR: 'sar', ARM_INS_ROR: 'ror'}[n]
+                if b.k != 'c' and f != 'ror': f = {'<<': 'lslr', '>>': 'lsrr', 'sar': 'asrr'}[f]
                 r = simp(f, a, b) if f in ('<<', '>>') else O(f, a, b)
             if i.update_flags: s.setflags('res', r)
             s.wr(R(0), r); return False
@@ -621,7 +717,9 @@ class Lift:
         return False
 
     def do_return(s):
-        s.exit = ('ret', s.rd(0), s.cond); return True
+        s.exit = ('ret', s.rf(0) if s.fn.returns_float else s.peek0(), s.cond); return True
+    def peek0(s):
+        v = s.rd(0); return C(0) if v.k == 'raw' and 'clobbered' in v.a else v
     def jump_reg(s, e):
         s.exit = ('jreg', e, s.cond); return True
     def jump_table(s, i):
@@ -742,7 +840,9 @@ def block_text(fn, b, wanted_flags):
         for (k, n), e in L.env.items():
             if (k == 'r' and n in (13, 14, 15)) : continue
             if e.k == k and e.a == n: continue
-            if k == 'r' and e.k == 'raw' and 'clobbered' in e.a: continue
+            if e.k == 'raw' and 'clobbered' in e.a:
+                if k == 's' or n == 12: continue
+                e = C(0)
             assign.append((('r%d' if k == 'r' else 'f%d') % n, e, k, n))
         if not assign: return []
         def refs(e):
@@ -784,6 +884,7 @@ def block_text(fn, b, wanted_flags):
         vc = fn.match_vcall(ex[1]) if ex[1].k == 't' else None
         if vc is not None and ex[2] is None:
             args = [L.env.get(('r', n), E('r', n)).render() for n in range(1, max(1, fn.nparams))]
+            if fn.returns_float: fn.warn.append('unsupported tail vcall returning a float')
             out += flagsave; term = ('ret', f'vcall({vc[0].render()}, {vc[1]}' + ''.join(', ' + a for a in args) + ')', None)
         else:
             out += flagsave + writeback(); term = ('jreg', ex[1].render(), ex[2].render() if ex[2] is not None else None)
@@ -901,7 +1002,31 @@ def draft(game, addr, name=None, structure=True, full=False):
     ints = sorted(n for k, n in params if k == 'r'); flts = sorted(n for k, n in params if k == 's')
     ni = (max(ints) + 1) if ints else 0
     fn.params = (ni, flts)
-    lifts = lift_function(fn, ni)                       # second pass: calls to unknown functions now know how many arguments are live
+    lifts = lift_function(fn, 4 if full else ni)                       # second pass: calls to unknown functions now know how many arguments are live
+    clob = {a: set() for a in fn.order}; changed = True
+    def succs(k, a):
+        ex = fn.blocks[a].lift.exit; nxt = fn.order[k + 1] if k + 1 < len(fn.order) else None
+        if ex is None: r = [nxt]
+        elif ex[0] == 'goto': r = [ex[1]]
+        elif ex[0] == 'cond': r = [ex[2], nxt]
+        elif ex[0] == 'table': r = list(fn.jt[ex[1]][1]) + [nxt]
+        else: r = [nxt] if ex[-1] is not None else []
+        return [t for t in r if t in clob]
+    while changed:
+        changed = False
+        for k, a in enumerate(fn.order):
+            L = fn.blocks[a].lift; o = set()
+            for q in [('r', n) for n in (0, 1, 2, 3, 12)] + [('s', n) for n in range(16)]:
+                e = L.env.get(q)
+                if e is None: o |= {q} & clob[a]
+                elif e.k == 'raw' and 'clobbered' in e.a: o.add(q)
+            for t in succs(k, a):
+                if not o <= clob[t]: clob[t] |= o; changed = True
+    for a in fn.order:
+        bad = fn.blocks[a].lift.entry_reads & clob[a]
+        ex = fn.blocks[a].lift.exit
+        if ex is not None and ex[0] == 'ret' and not fn.returns_float and ('r', 0) not in fn.blocks[a].lift.env: bad = bad - {('r', 0)}     # only returned: a void function
+        if bad: fn.warn.append(f'{a:06x} unsupported: reads {sorted(bad)} after a call destroyed them')
     em = Emitter(fn)
     em.region(0, len(fn.order), 1)
     txt = em.lines
@@ -914,6 +1039,10 @@ def draft(game, addr, name=None, structure=True, full=False):
     body = '\n'.join(keep)
     for nmf in sorted(set(re.findall(r'\bfl_[0-9a-f]+[ab]\b', body))):       # a saved flag operand nothing reads
         if len(re.findall(r'\b%s\b' % nmf, body)) == 1: body = re.sub(r'(?m)^\s*%s = [^\n]*\n' % nmf, '', body)
+    while True:                                                                # loads nothing uses (the function pointer of a recognised virtual call)
+        nb = re.sub(r'(?m)^[ \t]*(t\d+) = \*G<\w+>\([^;\n]*\);\n', lambda m: m.group(0) if len(re.findall(r'\b%s\b' % m.group(1), body)) > 1 else '', body)
+        if nb == body: break
+        body = nb
     # inline a temp used once, in the statement right after its definition
     lines = body.split('\n'); out = []; k = 0
     while k < len(lines):
@@ -950,7 +1079,7 @@ def draft(game, addr, name=None, structure=True, full=False):
     for w_ in fn.warn: head.append(f'// WARNING: {w_}')
     calls = sorted(set(re.findall(r'\bsub_[0-9A-F]{6}\b', body)))
     if calls: head.append('// not decompiled yet: ' + ', '.join(calls))
-    sig = f'u32 {fn.name}({", ".join(plist)})'
+    sig = f'{"float" if fn.returns_float else "u32"} {fn.name}({", ".join(plist)})'
     return '\n'.join(head) + f'\n{sig} {{\n' + ''.join('    ' + d + '\n' for d in decl) + body + '\n}\n'
 
 if __name__ == '__main__':

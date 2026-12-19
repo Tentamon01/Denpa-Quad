@@ -1,0 +1,27 @@
+#!/usr/bin/env python3
+"""Integration test of the generated functions: all active at once, no shadow check (hidden register conventions between translated callers and C++ callees only show here).
+python tools/integrate.py [seconds] [min vblanks]   finds the functions that break the run one after the other (shortest failing prefix of the list) and prints them."""
+import re, subprocess, sys, glob, os
+os.chdir(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+limit = sys.argv[1] if len(sys.argv) > 1 else '6'; need = int(sys.argv[2]) if len(sys.argv) > 2 else 60
+names = [n for f in sorted(glob.glob('decomp/src/game1/auto_*.cpp')) for n in re.findall(r'GFUNC\(0x[0-9a-f]+, \w+, (sub_[0-9A-F]+)', open(f, encoding='utf-8').read())]
+def ok(sel):
+    if not sel: return True
+    subprocess.run(['powershell', '-NoProfile', '-Command', f'$env:LIMIT="{limit}"; $env:ONLY="{",".join(sel)}"; & .\\build\\ab3.ps1 bis 0'], capture_output=True)
+    t = open('build/bis.log', encoding='utf-8', errors='replace').read(); m = re.search(r'stopped at emulated [\d.]+s, (\d+) vblanks', t)
+    return bool(m) and int(m.group(1)) >= need and 'ACCESS VIOLATION' not in t and 'did not' not in t
+bad = []
+while True:
+    sel = [n for n in names if n not in bad]
+    if ok(sel): break
+    lo, hi = 0, len(sel)                       # sel[:lo] works, sel[:hi] fails
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        if ok(sel[:mid]): lo = mid
+        else: hi = mid
+    bad.append(sel[hi - 1]); print('breaks the run:', sel[hi - 1], flush=True)
+    if len(bad) > 25: break
+# long run of what is left
+if len(bad) <= 25:
+    limit, need = '60', 2000; good = ok([n for n in names if n not in bad]); print('long run:', 'ok' if good else 'FAILS')
+print('bad:', ','.join(b[4:] for b in bad) or 'none', 'of', len(names))

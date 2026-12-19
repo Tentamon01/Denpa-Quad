@@ -6,6 +6,7 @@
 unsigned g_override_count = 0;
 CPU* g_ov_cpu = nullptr;
 uint32_t g_ov_skip_once = 0;
+bool g_ov_ret_float = false;
 struct OvEntry { uint32_t pc; OverrideFn fn; const char* name; unsigned long long calls; };
 static std::vector<OvEntry>& table() { static std::vector<OvEntry> t; return t; }
 static std::vector<uint8_t>& bits() { static std::vector<uint8_t> b(0x400000 / 4 / 8 + 1); return b; }
@@ -25,6 +26,6 @@ bool override_run(CPU& c) {
     if (g_ov_skip_once && c.pc == g_ov_skip_once) { g_ov_skip_once = 0; return false; }
     uint32_t o = c.pc - 0x100000;
     if (o >= 0x400000 || !(bits()[o >> 5] & (1u << ((o >> 2) & 7)))) return false;
-    for (OvEntry& e : table()) if (e.pc == c.pc && only_allows(e.name)) { ++e.calls; CPU* prev = g_ov_cpu; g_ov_cpu = &c; if (shadow_enabled()) shadow_run(c, e.fn, e.name, e.pc); else e.fn(c); g_ov_cpu = prev; return true; }
+    for (OvEntry& e : table()) if (e.pc == c.pc && only_allows(e.name)) { ++e.calls; CPU* prev = g_ov_cpu; g_ov_cpu = &c; if (shadow_enabled()) { shadow_run(c, e.fn, e.name, e.pc); if (g_ov_skip_once == e.pc && c.pc == e.pc) { g_ov_skip_once = 0; g_ov_cpu = prev; return false; } } else e.fn(c); g_ov_cpu = prev; return true; }
     return false;
 }

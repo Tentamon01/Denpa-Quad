@@ -2784,35 +2784,58 @@ uint32_t guest_call(uint32_t addr, uint32_t a0, uint32_t a1, uint32_t a2, uint32
 // ---- shadow verification of overrides (DENPA_SHADOW=1) ---------------------------------------------------------------------------
 // For each call of a decompiled function: snapshot all committed memory, run the override, record what it wrote, restore, run the ORIGINAL translated code
 // from the same state, and compare return value, callee-saved registers and every byte written. Timing-independent, so it proves the function exactly.
-// DENPA_SHADOW_EVERY=<n> checks every n-th call only (default 1), DENPA_SHADOW_MAX=<n> stops checking a function after n mismatches reports.
+// The first DENPA_SHADOW_FIRST calls (default 40) of a function are all checked, later ones at growing intervals (so the whole run is sampled); unchecked calls run the
+// original. DENPA_SHADOW_EVERY=<n> checks every n-th call only instead, DENPA_SHADOW_MAX=<n> stops checking a function after n mismatches reports.
 bool shadow_enabled() { static const bool on = getenv("DENPA_SHADOW") != nullptr; return on; }
-struct ShadowStat { unsigned long long calls = 0, checked = 0, mem_bad = 0, reg_bad = 0, r0_bad = 0, call_bad = 0, blocked = 0; };
+struct ShadowStat { unsigned long long calls = 0, checked = 0, mem_bad = 0, reg_bad = 0, r0_bad = 0, call_bad = 0, blocked = 0, next = 0; };
 static std::map<std::string, ShadowStat> g_shadow_stats;
-static std::vector<uint32_t> shadow_pages() { std::vector<uint32_t> v; for (uint32_t p = 0; p < (1u << 20); ++p) if (page_committed[p]) v.push_back(p); return v; }
-static void shadow_snapshot(const std::vector<uint32_t>& pages, std::vector<uint8_t>& out) { out.resize(pages.size() * 4096); for (size_t i = 0; i < pages.size(); ++i) memcpy(&out[i * 4096], M + ((uint64_t)pages[i] << 12), 4096); }
-static void shadow_restore(const std::vector<uint32_t>& pages, const std::vector<uint8_t>& in) { for (size_t i = 0; i < pages.size(); ++i) memcpy(M + ((uint64_t)pages[i] << 12), &in[i * 4096], 4096); }
-static void shadow_diff(const std::vector<uint32_t>& pages, const std::vector<uint8_t>& base, std::map<uint32_t, uint8_t>& out) {
-    for (size_t i = 0; i < pages.size(); ++i) {
-        const uint8_t* a = &base[i * 4096]; const uint8_t* b = M + ((uint64_t)pages[i] << 12);
+// A copy of guest memory is kept up to date with the pages Windows reports as written (MEM_WRITE_WATCH), so one check costs the pages touched, not all of memory.
+static std::vector<uint8_t*> g_mirror(1u << 20, nullptr);                       // per guest page: its copy (nullptr = never seen)
+static std::vector<std::pair<uint32_t, uint32_t>> shadow_ranges() {            // committed page ranges [first, end)
+    std::vector<std::pair<uint32_t, uint32_t>> r;
+    for (uint32_t p = 0; p < (1u << 20); ++p) if (page_committed[p]) { if (!r.empty() && r.back().second == p) ++r.back().second; else r.push_back({p, p + 1}); }
+    return r;
+}
+static std::vector<uint32_t> shadow_written(const std::vector<std::pair<uint32_t, uint32_t>>& ranges) {     // pages written since the last call (resets the watch)
+    static std::vector<void*> buf(1u << 20); std::vector<uint32_t> out;
+    for (auto& r : ranges) {
+        ULONG_PTR n = buf.size(); DWORD gran = 0;
+        if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, M + ((uint64_t)r.first << 12), (size_t)(r.second - r.first) << 12, buf.data(), &n, &gran)) { printf("GetWriteWatch failed\n"); fflush(stdout); ExitProcess(6); }
+        for (ULONG_PTR i = 0; i < n; ++i) out.push_back((uint32_t)(((uint8_t*)buf[i] - M) >> 12));
+    }
+    return out;
+}
+static void shadow_sync(const std::vector<std::pair<uint32_t, uint32_t>>& ranges) {
+    for (uint32_t p : shadow_written(ranges)) { if (!g_mirror[p]) g_mirror[p] = (uint8_t*)calloc(1, 4096); memcpy(g_mirror[p], M + ((uint64_t)p << 12), 4096); }
+}
+static const uint8_t* mirror_page(uint32_t p) { static const uint8_t zero[4096] = {}; return g_mirror[p] ? g_mirror[p] : zero; }     // (a committed page nobody wrote is zero)
+static void shadow_diff(const std::vector<uint32_t>& pages, std::map<uint32_t, uint8_t>& out) {
+    for (uint32_t p : pages) {
+        const uint8_t* a = mirror_page(p); const uint8_t* b = M + ((uint64_t)p << 12);
         if (memcmp(a, b, 4096) == 0) continue;
-        for (uint32_t k = 0; k < 4096; ++k) if (a[k] != b[k]) out[(pages[i] << 12) + k] = b[k];
+        for (uint32_t k = 0; k < 4096; ++k) if (a[k] != b[k]) out[(p << 12) + k] = b[k];
     }
 }
 void shadow_run(CPU& c, OverrideFn fn, const char* name, uint32_t addr) {
-    static const unsigned every = getenv("DENPA_SHADOW_EVERY") ? (unsigned)atoi(getenv("DENPA_SHADOW_EVERY")) : 1;
+    static const unsigned every = getenv("DENPA_SHADOW_EVERY") ? (unsigned)atoi(getenv("DENPA_SHADOW_EVERY")) : 0;
+    static const unsigned first = getenv("DENPA_SHADOW_FIRST") ? (unsigned)atoi(getenv("DENPA_SHADOW_FIRST")) : 40;
     static const unsigned maxrep = getenv("DENPA_SHADOW_MAX") ? (unsigned)atoi(getenv("DENPA_SHADOW_MAX")) : 5;
     ShadowStat& st = g_shadow_stats[name]; ++st.calls;
-    if (every > 1 && (st.calls % every)) { fn(c); return; }
-    ++st.checked;
-    const CPU c0 = c; const int64_t ns0 = now_ns; const std::vector<uint32_t> pages = shadow_pages(); std::vector<uint8_t> base; shadow_snapshot(pages, base);
+    static int depth = 0;                                   // inside a check, other decompiled functions run as the original (their own checks happen when they are called outside one)
+    const bool check = depth ? false : every ? st.calls % every == 0 : (st.calls <= first || st.calls >= st.next);
+    if (!check) { g_ov_skip_once = addr; return; }          // not checked: the caller dispatches the original
+    if (st.calls >= first) st.next = st.calls + st.calls / 12 + 1;
+    ++st.checked; struct Depth { Depth() { ++depth; } ~Depth() { --depth; } } in_check;
+    const CPU c0 = c; const int64_t ns0 = now_ns; const auto ranges = shadow_ranges(); shadow_sync(ranges);
     g_call_trace.clear(); g_trace_calls = true; g_nested_blocked = false;
     fn(c); g_trace_calls = false;
     // (if the override blocked on a kernel object, other threads ran meanwhile: that call cannot be restored and replayed)
-    if (g_nested_blocked) { ++st.blocked; c.r[14] = c0.r[14]; return; } const CPU c1 = c; std::map<uint32_t, uint8_t> w1; shadow_diff(pages, base, w1);
+    if (g_nested_blocked) { ++st.blocked; c.r[14] = c0.r[14]; return; } const CPU c1 = c; std::map<uint32_t, uint8_t> w1; const std::vector<uint32_t> pages1 = shadow_written(ranges); shadow_diff(pages1, w1); const bool ret_float = g_ov_ret_float;
     const std::vector<CallRec> calls1 = g_call_trace; std::set<uint32_t> stub_addrs; for (auto& r : calls1) stub_addrs.insert(r.addr);
     std::vector<CallRec> calls2;
     static const uint32_t span = getenv("DENPA_SHADOW_SPAN") ? (uint32_t)strtoul(getenv("DENPA_SHADOW_SPAN"), nullptr, 16) : 0x600;
-    shadow_restore(pages, base); c = c0; now_ns = ns0;      // (kernel objects made during the first run are not undone: functions that call the kernel can differ in handle values)
+    for (uint32_t p : pages1) memcpy(M + ((uint64_t)p << 12), mirror_page(p), 4096);
+    shadow_written(ranges); c = c0; now_ns = ns0;      // (kernel objects made during the first run are not undone: functions that call the kernel can differ in handle values)
     // run the original translated code to its return
     const uint32_t SENT = 0xFFFF0000u; c.r[14] = SENT; g_ov_skip_once = addr;
     for (uint64_t guard = 0; c.pc != SENT; ++guard) {
@@ -2824,7 +2847,8 @@ void shadow_run(CPU& c, OverrideFn fn, const char* name, uint32_t addr) {
         now_ns += 50;
         if (cur->waiting) nested_wait();
     }
-    const CPU c2 = c; std::map<uint32_t, uint8_t> w2; shadow_diff(pages, base, w2);
+    const CPU c2 = c; std::map<uint32_t, uint8_t> w2; { const std::vector<uint32_t> pages2 = shadow_written(ranges); shadow_diff(pages2, w2);
+        for (uint32_t p : pages2) { if (!g_mirror[p]) g_mirror[p] = (uint8_t*)calloc(1, 4096); memcpy(g_mirror[p], M + ((uint64_t)p << 12), 4096); } }
     // the stack below the caller's sp is dead scratch space (the original pushes there, a C++ function does not): ignore it
     for (auto* w : {&w1, &w2}) for (auto it = w->begin(); it != w->end(); ) { if (it->first < c0.r[13] && it->first + 0x20000 >= c0.r[13]) it = w->erase(it); else ++it; }
     // DENPA_SHADOW_OBJ=Name=<hex size>,...: compare memory only inside the object that is the first argument (for functions that call into the kernel, whose side effects elsewhere cannot be repeated)
@@ -2832,15 +2856,19 @@ void shadow_run(CPU& c, OverrideFn fn, const char* name, uint32_t addr) {
     auto oit = obj_only.find(name);
     if (oit != obj_only.end()) for (auto* w : {&w1, &w2}) for (auto it = w->begin(); it != w->end(); ) { if (it->first < c0.r[0] || it->first >= c0.r[0] + oit->second) it = w->erase(it); else ++it; }
     // the calls into not-yet-decompiled functions must be the same calls with the same arguments, in the same order (stack/float arguments only where the override passed any)
-    bool calls_ok = calls1.size() == calls2.size(); size_t bad_call = 0;
-    for (size_t i = 0; calls_ok && i < calls1.size(); ++i) {
-        const CallRec &x = calls1[i], &y = calls2[i]; const bool stk = x.a4 | x.a5, fl = x.f0 | x.f1;
+    // (a call to a function in the caller's own 4 KB chunk is a plain jump in the translated code and cannot be seen there: leave those out on both sides)
+    auto near_fn = [&](uint32_t t) { const uint32_t a0 = (addr - TEXT_BASE) / CHUNK_BYTES, t0 = (t - TEXT_BASE) / CHUNK_BYTES; return t0 == a0 || t0 == a0 + 1; };
+    auto drop_near = [&](std::vector<CallRec> v) { v.erase(std::remove_if(v.begin(), v.end(), [&](const CallRec& r) { return near_fn(r.addr); }), v.end()); return v; };
+    const std::vector<CallRec> calls1n = drop_near(calls1), calls2n = drop_near(calls2);
+    bool calls_ok = calls1n.size() == calls2n.size(); size_t bad_call = 0;
+    for (size_t i = 0; calls_ok && i < calls1n.size(); ++i) {
+        const CallRec &x = calls1n[i], &y = calls2n[i]; const bool stk = x.a4 | x.a5, fl = x.f0 | x.f1;
         auto instack = [](uint32_t v) { return v >= 0x0f000000u && v < 0x10000000u; };   // both point into the stack (a local passed by address): the frames differ by design
         auto diff = [&](uint32_t a, uint32_t b) { return a != 0 && a != b && !(instack(a) && instack(b)); };   // an argument the override left at 0 is 'not passed': the original may leave anything there
         if (x.addr != y.addr || diff(x.a0, y.a0) || diff(x.a1, y.a1) || diff(x.a2, y.a2) || diff(x.a3, y.a3) || (stk && (diff(x.a4, y.a4) || diff(x.a5, y.a5))) || (fl && (diff(x.f0, y.f0) || diff(x.f1, y.f1)))) { calls_ok = false; bad_call = i; }
     }
-    if (!calls_ok) { ++st.call_bad; if (st.call_bad <= maxrep) { printf("SHADOW MISMATCH %s call %llu (calls to other functions): override made %zu, original %zu\n", name, st.calls, calls1.size(), calls2.size());
-        for (size_t i = bad_call; i < std::min(calls1.size(), calls2.size()) && i < bad_call + 1; ++i) { const CallRec &x = calls1[i], &y = calls2[i]; printf("   #%zu override %06x(%x %x %x %x | %x %x) original %06x(%x %x %x %x | %x %x)\n", i, x.addr, x.a0, x.a1, x.a2, x.a3, x.a4, x.a5, y.addr, y.a0, y.a1, y.a2, y.a3, y.a4, y.a5); }
+    if (!calls_ok) { ++st.call_bad; if (st.call_bad <= maxrep) { printf("SHADOW MISMATCH %s call %llu (calls to other functions): override made %zu, original %zu\n", name, st.calls, calls1n.size(), calls2n.size());
+        for (size_t i = bad_call; i < std::min(calls1n.size(), calls2n.size()) && i < bad_call + 1; ++i) { const CallRec &x = calls1n[i], &y = calls2n[i]; printf("   #%zu override %06x(%x %x %x %x | %x %x) original %06x(%x %x %x %x | %x %x)\n", i, x.addr, x.a0, x.a1, x.a2, x.a3, x.a4, x.a5, y.addr, y.a0, y.a1, y.a2, y.a3, y.a4, y.a5); }
         fflush(stdout); } }
     // compare
     bool mem_ok = (w1 == w2), reg_ok = true;
@@ -2851,7 +2879,8 @@ void shadow_run(CPU& c, OverrideFn fn, const char* name, uint32_t addr) {
         for (auto& kv : w1) if (!w2.count(kv.first) && n++ < 6) printf("   %08x override wrote %02x, original did not write\n", kv.first, kv.second);
         fflush(stdout); } }
     if (!reg_ok) { ++st.reg_bad; if (st.reg_bad <= maxrep) { printf("SHADOW MISMATCH %s call %llu (callee-saved registers):", name, st.calls); for (int r = 4; r <= 13; ++r) if (c1.r[r] != c2.r[r]) printf(" r%d override %08x original %08x;", r, c1.r[r], c2.r[r]); printf("\n"); fflush(stdout); } }
-    if (c1.r[0] != c2.r[0]) { ++st.r0_bad; if (st.r0_bad <= maxrep) { printf("shadow note %s call %llu: r0 override %08x original %08x (a void function leaves r0 undefined)\n", name, st.calls, c1.r[0], c2.r[0]); fflush(stdout); } }
+    if (ret_float) { if (fbits(c1.s.f[0]) != fbits(c2.s.f[0])) { ++st.r0_bad; if (st.r0_bad <= maxrep) { printf("SHADOW MISMATCH %s call %llu (float result): override %g original %g\n", name, st.calls, c1.s.f[0], c2.s.f[0]); fflush(stdout); } } }
+    else if (c1.r[0] != c2.r[0]) { ++st.r0_bad; if (st.r0_bad <= maxrep) { printf("shadow note %s call %llu: r0 override %08x original %08x (a void function leaves r0 undefined)\n", name, st.calls, c1.r[0], c2.r[0]); fflush(stdout); } }
     c.pc = c0.r[14]; c.r[14] = c0.r[14];      // continue as if the function returned normally (memory and registers are the original's)
 }
 static struct ShadowReport { ~ShadowReport() { for (auto& kv : g_shadow_stats) printf("shadow %-28s %llu calls, %llu checked, %llu memory mismatches, %llu register mismatches, %llu call mismatches, %llu r0 differences, %llu blocked (not verified)\n", kv.first.c_str(), kv.second.calls, kv.second.checked, kv.second.mem_bad, kv.second.reg_bad, kv.second.call_bad, kv.second.r0_bad, kv.second.blocked); } } g_shadow_report;
@@ -3046,7 +3075,7 @@ int main(int argc, char** argv) {
     romfs_base = image_base + romfs_off + 0x1000;   // SelfNCCH exposes IVFC Level 3
     romfs_size = romfs_section_size - 0x1000;
 
-    M = (uint8_t*)VirtualAlloc(nullptr, 0x100000000ull + 0x10000, MEM_RESERVE, PAGE_NOACCESS);
+    M = (uint8_t*)VirtualAlloc(nullptr, 0x100000000ull + 0x10000, MEM_RESERVE | (shadow_enabled() ? MEM_WRITE_WATCH : 0), PAGE_NOACCESS);
     if (!M) { printf("cannot reserve address space\n"); return 1; }
     auto code = load(dir + "/code.bin"), ex = load(dir + "/exheader.bin");
     if (ex.size() < 0x40) { printf("exheader is truncated in %s\n", dir.c_str()); return 1; }

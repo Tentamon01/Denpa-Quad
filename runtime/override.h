@@ -17,3 +17,5 @@ uint32_t guest_call(uint32_t addr, uint32_t a0 = 0, uint32_t a1 = 0, uint32_t a2
     static struct name##_registrar { name##_registrar() { override_register(addr, name, #name); } } name##_instance; \
     static void name(CPU& c)
 #define DECOMP_RETURN do { c.pc = c.r[14]; return; } while (0)
+
+extern bool g_ov_ret_float;                 // the override that just ran returns a float (in s0)
