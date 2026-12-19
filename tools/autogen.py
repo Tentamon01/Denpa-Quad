@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Batch of machine-generated first drafts as compilable source.
 
-    python tools/autogen.py <game#> <out.cpp> --pick N          the N smallest not yet decompiled functions the title run executes (build/entries_title.txt)
+    python tools/autogen.py <game#> <out.cpp> --pick N          the N smallest not yet decompiled functions the title run executes (build/entries_title.txt); with ALLFN=1 of the whole program
     python tools/autogen.py <game#> <out.cpp> <hex addr> ...     those functions
 
 Each function becomes GFUNC(addr, u32, sub_XXXXXX, (u32 r0, u32 r1, u32 r2, u32 r3, float f0)) with the body from tools/draft.py. They are verified against the
@@ -25,7 +25,7 @@ def main():
         ent = {int(l.split()[0], 16) for l in open('build/entries_title.txt')}
         stubs = {int(x, 16) for x in re.findall(r'STUB\(([0-9A-F]+)\)', open(f'{src}/stubs.inc').read())}
         skip = {int(x, 16) for x in os.environ.get('SKIP', '').split(',') if x}
-        cand = [f for f in starts if f in ent and f not in dec and f not in auto_have and f not in stubs and f not in skip and f < 0x2fe000]
+        cand = [f for f in starts if (f in ent or os.environ.get('ALLFN')) and f not in dec and f not in auto_have and f not in stubs and f not in skip and f < 0x2fe000]
         cand.sort(key=lambda f: (info(f)[0], f)); addrs = cand
         want = n
     else:

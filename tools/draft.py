@@ -59,7 +59,10 @@ class E:
             if op == 'sge': return f'((s32){x[0]} >= (s32){x[1]})' if not top else f'(s32){x[0]} >= (s32){x[1]}'
             if op == 'sneg': return f'((s32){x[0]} < 0)'
             if op == 'sdiv': return f'(u32)((s32){x[0]} / (s32){x[1]})'
-            if op == 'sel': return f'({x[0]} ? {x[1]} : {x[2]})'
+            if op == 'sel':
+                c = s.args[0]; c = c.args[0] if c.k == 'op' and c.a == '!' else c
+                if c.k == 'op' and c.ty == 'fc' and {y.render() for y in c.args} == {y.render() for y in s.args[1:]}: return f'fselect({x[0]}, {x[1]}, {x[2]})'      # a minimum or maximum
+                return f'({x[0]} ? {x[1]} : {x[2]})'
             if op == 'f2u': return f'f2u({x[0]})'
             if op == 'u2f': return f'u2f({x[0]})'
             if op == 'cvt_f_s': return f'(float)(s32){x[0]}'
@@ -627,7 +630,7 @@ def u2f(e):
 class Lift:
     """lifts one block: statements in St form, registers as expressions over the block-entry values"""
     def __init__(s, fn, blk, fl_in):
-        s.fn, s.b = fn, blk; s.env = {}; s.st = []; s.fl = s.fl0 = fl_in; s.fl0_used = False; s.addr = 0; s.cond = None; s.call_clobber = set(); s.reads = set(); s.writes = set(); s.entry_reads = set(); s.fwritten = set()
+        s.fn, s.b = fn, blk; s.env = {}; s.st = []; s.ffl = None; s.fl = s.fl0 = fl_in; s.fl0_used = False; s.addr = 0; s.cond = None; s.call_clobber = set(); s.reads = set(); s.writes = set(); s.entry_reads = set(); s.fwritten = set()
         s.defined_since_call = set(); s.ret = None; s.exit = None
 
     # -- registers
@@ -769,8 +772,8 @@ class Lift:
             extra = bool(fl or ns)
             if extra: args = s.fixed_args(None, fl, ns)
             else:
-                args = s.call_args(None, 0)
-                while args and args[-1] is e: args.pop()
+                args = [s.peek(n) for n in range(4)]             # every register that still holds a value: which ones the callee reads is not known
+                while args and (args[-1] is e or args[-1].k == 'c' and args[-1].a == 0 and ('r', len(args) - 1) not in s.defined_since_call): args.pop()
             X = 'x' if extra else ''
             if vc is not None:
                 obj, slot = vc
@@ -1055,8 +1058,13 @@ class Lift:
         if n == ARM_INS_VSQRT and ops[0].reg in SREG: s.wf(SREG[ops[0].reg], O('fsqrt', fv(1), ty='f')); return False
         if n == ARM_INS_VABS and ops[0].reg in SREG: s.wf(SREG[ops[0].reg], O('fabs', fv(1), ty='f')); return False
         if n == ARM_INS_VNEG and ops[0].reg in SREG: s.wf(SREG[ops[0].reg], O('fneg', fv(1), ty='f')); return False
-        if n in (ARM_INS_VCMP, ARM_INS_VCMPE): s.setflags('fcmp', fv(0), fv(1)); return False
-        if mn.startswith('vmrs'): return False
+        if n in (ARM_INS_VCMP, ARM_INS_VCMPE):                                   # sets the float status flags; they reach the condition flags with the next vmrs
+            new = ('fcmp', fv(0), fv(1)); old = s.ffl
+            if s.cond is not None and old is None: fn.warn.append(f'{s.addr:06x} unsupported conditional float compare')
+            s.ffl = new if s.cond is None else ('either', s.cond, (new, old)); return False
+        if mn.startswith('vmrs'):
+            if s.ffl is None or 'apsr' not in i.op_str: fn.warn.append(f'{s.addr:06x} unsupported vmrs'); return False
+            s.fl = s.ffl; return False
         if n == ARM_INS_VCVT or n == ARM_INS_VCVTR:
             m = re.match(r'vcvtr?(?:[a-z]*)\.([a-z0-9]+)\.([a-z0-9]+)', mn)
             if not m or ops[0].reg not in SREG or ops[1].reg not in SREG: return None
@@ -1396,7 +1404,7 @@ def draft(game, addr, name=None, structure=True, full=False):
         fsz = fn.frame_size + 4 * ns
         if fsz > 0x4000: raise ValueError('large stack frame')
         if any(int(x, 0) >= fsz for x in re.findall(r'\bfr \+ (0x[0-9a-f]+|\d+)', body)) and full: raise ValueError('reads the stack arguments of its caller')
-        decl.append(f'const Frame fr({fsz});   // {fn.frame_size} bytes of locals' + (f', {ns} stack arguments' if ns else ''))
+        decl.append(f'const Frame fr({fsz}{f", {fsz - fn.frame_size}" if fsz != fn.frame_size else ""});   // {fn.frame_size} bytes of locals' + (f', {ns} stack arguments' if ns else ''))
         for k in range(ns): decl.append(f'*G<u32>(fr + {fn.frame_size + 4 * k}) = a{4 + k};')
     head = [f'// DRAFT of 0x{addr:06x} ({(fn.end - addr) // 4} instructions), machine-generated from the disassembly. Not final: types, names and structure are guesses.']
     for w_ in fn.warn: head.append(f'// WARNING: {w_}')
