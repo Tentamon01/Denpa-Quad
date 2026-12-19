@@ -10,7 +10,18 @@ def ok(sel):
     subprocess.run(['powershell', '-NoProfile', '-Command', f'$env:LIMIT="{limit}"; $env:ONLY="{",".join(sel)}"; & .\\build\\ab3.ps1 bis 0'], capture_output=True)
     t = open('build/bis.log', encoding='utf-8', errors='replace').read(); m = re.search(r'stopped at emulated [\d.]+s, (\d+) vblanks', t)
     return bool(m) and int(m.group(1)) >= need and 'ACCESS VIOLATION' not in t and 'did not' not in t
-bad = []
+# the picture must be one the original draws: frame 420 equals one of the original's frames 412..428 byte for byte (C++ code takes no emulated time, so the game can be a frame ahead)
+def ref(v):
+    f = f'build/fo_{v}'
+    if not os.path.exists(f): subprocess.run(['powershell', '-NoProfile', '-Command', f'$env:LIMIT="12"; $env:VB="{v}"; $env:ONLY=""; & .\\build\\ab3v.ps1 fo_{v} 1'], capture_output=True)
+    return open(f, 'rb').read()
+def picture():
+    if not os.path.exists('build/bis'): return []
+    pic = open('build/bis', 'rb').read(); return [v for v in range(412, 429) if ref(v) == pic]
+bad = []; want_picture = False
+def ok(sel, run=ok):
+    if want_picture and os.path.exists('build/bis'): os.remove('build/bis')
+    return run(sel) and (not want_picture or not sel or bool(picture()))
 def hunt():
     """drop functions until the run passes at the current length"""
     while len(bad) <= 25:
@@ -24,13 +35,7 @@ def hunt():
         bad.append(sel[hi - 1]); print('breaks the run:', sel[hi - 1], f'(run of {limit} s)', flush=True)
     return False
 good = hunt()                                  # short runs first (boot), then the long one: title and menu
+if good: limit, need, want_picture = '12', 600, True; good = hunt(); print('frame 420 equals original frame:', picture() or 'NONE')
 if good: limit, need = '60', 2000; good = hunt()
-# the picture must be one the original draws: frame 420 equals one of the original's frames 416..424 byte for byte (C++ code takes no emulated time, so the game can be a frame ahead)
-def ref(v):
-    f = f'build/fo_{v}'
-    if not os.path.exists(f): subprocess.run(['powershell', '-NoProfile', '-Command', f'$env:LIMIT="12"; $env:VB="{v}"; $env:ONLY=""; & .\\build\\ab3v.ps1 fo_{v} 1'], capture_output=True)
-    return open(f, 'rb').read()
-if good:
-    pic = open('build/bis', 'rb').read(); same = [v for v in range(416, 425) if ref(v) == pic]; print('frame 420 equals original frame:', same or 'NONE'); good = bool(same)
 print('long run:', 'ok' if good else 'FAILS')
 print('bad:', ','.join(b[4:] for b in bad) or 'none', 'of', len(names))

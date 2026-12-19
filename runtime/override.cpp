@@ -6,7 +6,7 @@
 unsigned g_override_count = 0;
 CPU* g_ov_cpu = nullptr;
 uint32_t g_ov_skip_once = 0;
-bool g_ov_ret_float = false;
+bool g_ov_ret_float = false, g_ov_quiet = false;
 struct OvEntry { uint32_t pc; OverrideFn fn; const char* name; unsigned long long calls; };
 static std::vector<OvEntry>& table() { static std::vector<OvEntry> t; return t; }
 static std::vector<uint8_t>& bits() { static std::vector<uint8_t> b(0x400000 / 4 / 8 + 1); return b; }

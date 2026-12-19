@@ -128,8 +128,90 @@ def read_code(game):
 
 def word(code, a): return struct.unpack_from('<I', code, a - BASE)[0]
 
+def _conditional(m):
+    b = m.split('.')[0]; return b[-2:] in ('eq', 'ne', 'hs', 'lo', 'mi', 'pl', 'vs', 'vc', 'hi', 'ls', 'ge', 'lt', 'gt', 'le') and b not in ('teq', 'movs', 'muls', 'mls', 'smlals', 'umlals', 'vmls', 'vnmls', 'bics', 'vcvt', 'svc', 'lsls')
+def _reg_list(t):
+    """registers named in an operand text, ranges and d registers spelled out"""
+    out = []
+    for x, y in re.findall(r'\b([rsd]\d+|sb|sl|fp|ip|sp|lr|pc)\b(?:\s*-\s*([rsd]\d+))?', t):
+        rs = [x] if not y else [f'{x[0]}{k}' for k in range(int(x[1:]), int(y[1:]) + 1)]
+        for r in rs: out += [f's{2 * int(r[1:])}', f's{2 * int(r[1:]) + 1}'] if r[0] == 'd' and r[1:].isdigit() else [r]
+    return out
+def _operand_regs(m, o):
+    """(registers read, registers written) of one instruction, from its text"""
+    if m.startswith(('pop', 'vpop')): return set(), set(_reg_list(o))
+    if m.startswith(('push', 'vpush', 'str', 'stm', 'vstr', 'vstm', 'cmp', 'cmn', 'tst', 'teq', 'vcmp')): return set(_reg_list(o)), set()
+    if m.startswith(('ldm', 'vldm')): b, l = o.split('{', 1); return set(_reg_list(b)), set(_reg_list(l))
+    p = o.split(','); n = 2 if m.startswith(('ldrd', 'umull', 'smull', 'umlal', 'smlal')) and not m.startswith(('smlalbb', 'smullbb')) else 1
+    if m.startswith('vmov') and len(p) == 3 and p[0].strip()[0] == 'r' : n = 2
+    w = set(_reg_list(','.join(p[:n]))); r = set(_reg_list(','.join(p[n:])))
+    if m.startswith(('umlal', 'smlal', 'vmla', 'vmls', 'vnml', 'bfi', 'bfc', 'movt')): r |= w
+    return r, w
 def _is_call(m): return m == 'bl' or (len(m) == 4 and m.startswith('bl'))
-_retf = {}
+_retf = {}; _void = {}; _scan = {}; _writes = {}; _extra = {}; _readers = {}; _void0 = {}
+_outs = {}
+def outputs(game, f):
+    """registers (r0 r1 s0..s3) the function leaves a value in that it never reads itself: a compiler writes nothing for no reason, so these are its results"""
+    if game not in _outs:
+        import pickle
+        path = f'build/g{game}outputs.pkl'
+        _outs[game] = pickle.load(open(path, 'rb')) if os.path.exists(path) else _all_outputs(game)
+        if not os.path.exists(path): pickle.dump(_outs[game], open(path, 'wb'))
+    return _outs[game].get(f, frozenset())
+def _all_outputs(game):
+    code = read_code(game); probe = Func.__new__(Func); probe.game = game; starts = list(probe.starts()); res = {}
+    words = struct.unpack(f'<{len(code) // 4}I', code[:len(code) // 4 * 4]); todo = sorted(set(starts) | {w for w in words if BASE <= w < BASE + len(code) and not w & 3})
+    REGS = ('r0', 'r1', 's0', 's1', 's2', 's3')
+    for t in todo:
+        if not (BASE <= t < BASE + len(code) - 4): continue
+        try: insns, _ = discover(code, t, starts)
+        except Exception: continue
+        if not insns: continue
+        rows = {}
+        for a, i in insns.items():
+            m, o = i.mnemonic, i.op_str; c = i.cc != ARM_CC_AL; tgt = branch_target(i); kind = ''; suc = [a + 4]
+            if i.id in (ARM_INS_BL, ARM_INS_BLX): kind = 'call'
+            elif tgt is not None:
+                if tgt in insns: suc = [tgt] + ([a + 4] if c else [])
+                else: kind = 'call'; suc = [a + 4] if c else []
+            elif is_return(i): kind = 'ret'; suc = [a + 4] if c else []
+            elif i.id == ARM_INS_BX or jump_table(code, i) is not None: kind = 'call'; suc = [a + 4] if c else []        # (a computed jump: assume it reads everything)
+            R, W = (set(), set()) if kind else _operand_regs(m, o)
+            multi = m.startswith(('umull', 'smull', 'ldm', 'ldrd', 'pop', 'vldm', 'vpop'))
+            rows[a] = (R, W, kind, suc, c, multi)
+        out = set()
+        for a, (R, W, kind, suc, c, multi) in rows.items():
+            if kind or multi: continue
+            for reg in W & set(REGS):
+                st = list(suc); seen = set(); ret = read = False
+                while st and not read:
+                    x = st.pop()
+                    if x in seen or x not in rows: continue
+                    seen.add(x); r = rows[x]
+                    if r[2] == 'call' or reg in r[0]: read = True; break
+                    if r[2] == 'ret': ret = True
+                    if reg in r[1] and not r[4]: continue
+                    st += r[3]
+                if ret and not read: out.add(reg)
+        if out: res[t] = frozenset(out)
+    return res
+def extra_results(game, f):
+    """registers besides the declared result that a caller reads after calling f (a second float, the upper half of a 64-bit value, ...)"""
+    _result_regs(game); o = outputs(game, f) - {'r0'}
+    if f in float_returns(game): o = outputs(game, f) - {'s0'} - ({'r0'} if f in _void0[game] else set())
+    return _extra[game].get(f, set()) | o
+def results_read_at(game, f, lr, is_float):
+    """the same for one real return address (found by the shadow run: also covers virtual calls)"""
+    _result_regs(game); bad = set()
+    for reg in ('s0', 's1', 's2', 's3', 'r1'):
+        if reg not in _writes[game][f] or (reg == 's0' and is_float): continue
+        r = _scan[game](lr, reg)
+        if r == 'read' or (r and r & _readers[game][reg]): bad.add(reg)
+    if is_float and _scan[game](lr, 'r0') == 'read': bad.add('r0')
+    return bad
+def void_functions(game):
+    """functions whose result no caller reads (and whose address is stored nowhere)"""
+    _result_regs(game); return _void[game]
 def float_returns(game):
     """functions whose s0 is read by a caller after the call"""
     return _result_regs(game)[0]
@@ -165,18 +247,14 @@ def _result_regs(game):
                     dep.add(owner(a0 - 4))
                     if m in ('pop', 'ldm'): break
                     a += 4; continue
-                parts = o.split(',', 1); first = parts[0].strip(' {}!'); rest = parts[1] if len(parts) > 1 else ''
-                store = m.startswith(('str', 'stm', 'push', 'vstr', 'vstm', 'vpush', 'cmp', 'cmn', 'tst', 'teq', 'vcmp', 'vmla', 'vmls', 'vnml'))
-                regs = set(toks(o)) if store else set(toks(rest))
-                if reg[0] == 's' and any(x == 'd0' for x in toks(o)): break
-                if '-' in o and m.startswith(('push', 'stm')): pass
-                if reg in regs: return 'read'
-                if first == reg and not store: break
-                if reg == 'r1' and m.startswith(('ldm', 'ldrd')) and 'r1' in toks(o): break
+                R, W = _operand_regs(m, o)
+                if reg in R: return 'read'
+                if reg in W: break               # (also a conditional write: they come in pairs, moveq + movne)
                 a += 4
         return dep
-    out = []
-    for reg in ('s0', 'r1', 'r0'):
+    _scan[game] = scan; out = []
+    reading = {}
+    for reg in ('s0', 'r1', 'r0', 's1', 's2', 's3'):
         votes = collections.defaultdict(lambda: [0, 0]); deps = collections.defaultdict(set)      # per function: call sites that read the register / that do not; callers that just return it
         for a, m, o in ins:
             if not o.startswith('#'): continue
@@ -192,17 +270,53 @@ def _result_regs(game):
             changed = False
             for f, qs in deps.items():
                 if f not in read and f not in votes and any(q in read for q in qs): read.add(f); changed = True
-        out.append(read)
+        out.append(read); reading[reg] = ({f for f, (y, n) in votes.items() if y}, {f for f in votes}, deps)
     # a float result needs code that produces s0 (or a float-returning callee), and no caller that takes the result from r0
     sets0 = set(); calls = collections.defaultdict(set)
     for a, m, o in ins:
         if m.startswith('v') and not m.startswith(('vstr', 'vstm', 'vpush', 'vcmp', 'vmrs')) and re.match(r'\{?s0\b|\{?d0\b|[a-z]\w*!?, \{s0\b', o): sets0.add(owner(a))
         elif o.startswith('#') and (_is_call(m) or m == 'b') and int(o[1:], 16) in ss: calls[owner(a)].add(int(o[1:], 16))
-    s0read, r1read, r0read = out; good = {f for f in s0read if f in sets0}; changed = True
+    s0read, r1read, r0read = out[:3]; good = {f for f in s0read if f in sets0}; changed = True
     while changed:
         changed = False
         for f in s0read:
             if f not in good and calls[f] & good: good.add(f); changed = True
+    for f in ss:
+        if 's0' in outputs(game, f) and 'r0' not in outputs(game, f) and f not in r0read: good.add(f)
+    _void0[game] = {f for f in ss if f not in r0read}
+    # no caller reads r0: a void function. Only decided when every use is a direct call (the address is not stored in a table)
+    some, called, dp = reading['r0']; code = read_code(game); stored = set(struct.unpack(f'<{len(code) // 4}I', code[:len(code) // 4 * 4]))
+    nv = set(some) | {f for f in ss if f in stored or f not in called}; changed = True
+    while changed:
+        changed = False
+        for f, qs in dp.items():
+            if f not in nv and any(q in nv for q in qs): nv.add(f); changed = True
+    _void[game] = ss - nv
+    # results besides the declared one: registers some caller reads after the call although the function (or something it calls) changes them
+    wr = collections.defaultdict(set); cl = collections.defaultdict(set); REGS = ('s0', 's1', 's2', 's3', 'r1')
+    for a, m, o in ins:
+        w = owner(a) if a >= starts[0] else None
+        if w is None: continue
+        if o.startswith('#') and (_is_call(m) or m == 'b') and int(o[1:], 16) in ss: cl[w].add(int(o[1:], 16)); continue
+        if m.startswith('blx') or (m.startswith('bx') and o != 'lr'): wr[w] |= set(REGS); continue
+        if m.startswith('b') and not m.startswith(('bic', 'bf')): continue
+        wr[w] |= _operand_regs(m, o)[1] & set(REGS)
+    own = {f: set(v) for f, v in wr.items()}; changed = True
+    while changed:
+        changed = False
+        for f, gs in cl.items():
+            n = set().union(*[wr[g] for g in gs if g in wr]) if gs else set()
+            if not n <= wr[f]: wr[f] |= n; changed = True
+    own = {f: set(v) for f, v in own.items()}; _writes[game] = wr; extra = collections.defaultdict(set)
+    for reg in REGS:
+        some, _, dp = reading[reg]; rd = set(some); changed = True
+        while changed:
+            changed = False
+            for f, qs in dp.items():
+                if f not in rd and qs & rd: rd.add(f); changed = True
+        for f in rd:
+            if reg in (wr[f] if f in some else own.get(f, ())) and not (reg == 's0' and f in good - r0read): extra[f].add(reg)
+    _extra[game] = extra; _readers[game] = {reg: set(reading[reg][0]) for reg in REGS}
     _retf[game] = (good - r0read, r1read, (s0read - good) | (good & r0read)); return _retf[game]
 def unclear_returns(game):
     """functions where the callers do not settle whether the result is in r0 or s0"""
@@ -606,6 +720,7 @@ class Lift:
             if t in fn.retf and kret != 'float': name = f'subf_{t:06X}'; kret = 'float'
         else: args = s.call_args(['float' if re.match(r'^\s*float\b', p) else 'u32' for p in known[1]], 4)
         text = f"{name}({', '.join(a.render() for a in args)})"
+        if known is not None and fn.full: text = f'HAND({text})'
         if fn.returns_float != (kret == 'float'): fn.warn.append(f'{s.addr:06x} unsupported: tail call with another result type')
         if kret == 'void': fn.warn.append(f'{s.addr:06x} unsupported tail call of a void function')
         s.exit = ('ret', E('raw', text if kret in ('u32', 'float') else f'(u32){text}'), s.cond); return True
@@ -625,12 +740,14 @@ class Lift:
             else: args = s.call_args(['float' if re.match(r'^\s*float\b', p) else 'u32' for p in params], fn.nparams)      # hand-decompiled signature: parameter types as written
             ret = kret
             argtext = ', '.join(a.render() for a in args)
+            call = f'{name}({argtext})'
+            if known is not None and fn.full: call = f'HAND({call})'
             if ret in ('void',):
-                s.emit(f'{name}({argtext});'); res = None
+                s.emit(f'{call};'); res = None
             elif ret == 'float':
-                tn = s.temp('float'); s.emit(f'{tn} = {name}({argtext});', tn); res = ('f', T(tn, 'f'))
+                tn = s.temp('float'); s.emit(f'{tn} = {call};', tn); res = ('f', T(tn, 'f'))
             else:
-                tn = s.temp(); s.emit(f'{tn} = (u32){name}({argtext});', tn); res = ('r', T(tn))
+                tn = s.temp(); s.emit(f'{tn} = (u32){call};', tn); res = ('r', T(tn))
         else:                                              # indirect call through a register: virtual call or function pointer
             e = indirect
             vc = fn.match_vcall(e)

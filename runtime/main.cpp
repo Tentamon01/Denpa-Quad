@@ -2769,7 +2769,7 @@ static uint32_t fbits(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
 static float g_call_s0 = 0.0f;
 uint32_t guest_call(uint32_t addr, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, float f0, float f1, uint32_t a4, uint32_t a5, float f2, float f3, uint32_t a6, uint32_t a7, float f4, float f5, uint32_t a8, uint32_t a9, float f6, float f7, uint32_t a10, uint32_t a11) {
     CPU& c = *g_ov_cpu;
-    if (g_trace_calls) g_call_trace.push_back({addr, a0, a1, a2, a3, a4, a5, fbits(f0), fbits(f1), {fbits(f2), fbits(f3), fbits(f4), fbits(f5), fbits(f6), fbits(f7), a6, a7, a8, a9, a10, a11}}); const CPU saved = c; const uint32_t SENTINEL = 0xFFFF0000u;
+    if (g_trace_calls && !g_ov_quiet) g_call_trace.push_back({addr, a0, a1, a2, a3, a4, a5, fbits(f0), fbits(f1), {fbits(f2), fbits(f3), fbits(f4), fbits(f5), fbits(f6), fbits(f7), a6, a7, a8, a9, a10, a11}}); const CPU saved = c; const uint32_t SENTINEL = 0xFFFF0000u;
     c.r[0] = a0; c.r[1] = a1; c.r[2] = a2; c.r[3] = a3; c.s.f[0] = f0; c.s.f[1] = f1; c.r[14] = SENTINEL; c.pc = addr;
     { const float fx[6] = {f2, f3, f4, f5, f6, f7}; for (int i = 0; i < 6; ++i) c.s.f[2 + i] = fx[i]; }
     { const uint32_t ax[8] = {a4, a5, a6, a7, a8, a9, a10, a11}; c.r[13] -= 32; for (int i = 0; i < 8; ++i) ST32(c.r[13] + 4 * i, ax[i]); }
@@ -2795,6 +2795,7 @@ float guest_callf(uint32_t addr, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t
 bool shadow_enabled() { static const bool on = getenv("DENPA_SHADOW") != nullptr; return on; }
 struct ShadowStat { unsigned long long calls = 0, checked = 0, mem_bad = 0, reg_bad = 0, r0_bad = 0, call_bad = 0, blocked = 0, next = 0; };
 static std::map<std::string, ShadowStat> g_shadow_stats;
+static std::map<std::string, std::set<uint32_t>> g_shadow_sites;      // where each function returned to (tools/batch.py looks at which registers those callers read)
 // A copy of guest memory is kept up to date with the pages Windows reports as written (MEM_WRITE_WATCH), so one check costs the pages touched, not all of memory.
 static std::vector<uint8_t*> g_mirror(1u << 20, nullptr);                       // per guest page: its copy (nullptr = never seen)
 static std::vector<std::pair<uint32_t, uint32_t>> shadow_ranges() {            // committed page ranges [first, end)
@@ -2826,7 +2827,7 @@ void shadow_run(CPU& c, OverrideFn fn, const char* name, uint32_t addr) {
     static const unsigned every = getenv("DENPA_SHADOW_EVERY") ? (unsigned)atoi(getenv("DENPA_SHADOW_EVERY")) : 0;
     static const unsigned first = getenv("DENPA_SHADOW_FIRST") ? (unsigned)atoi(getenv("DENPA_SHADOW_FIRST")) : 40;
     static const unsigned maxrep = getenv("DENPA_SHADOW_MAX") ? (unsigned)atoi(getenv("DENPA_SHADOW_MAX")) : 5;
-    ShadowStat& st = g_shadow_stats[name]; ++st.calls;
+    ShadowStat& st = g_shadow_stats[name]; ++st.calls; g_shadow_sites[name].insert(c.r[14]);
     static int depth = 0;                                   // inside a check, other decompiled functions run as the original (their own checks happen when they are called outside one)
     const bool check = depth ? false : every ? st.calls % every == 0 : (st.calls <= first || st.calls >= st.next);
     if (!check) { g_ov_skip_once = addr; return; }          // not checked: the caller dispatches the original
@@ -2870,7 +2871,7 @@ void shadow_run(CPU& c, OverrideFn fn, const char* name, uint32_t addr) {
     bool calls_ok = calls1n.size() == calls2n.size(); size_t bad_call = 0;
     for (size_t i = 0; calls_ok && i < calls1n.size(); ++i) {
         const CallRec &x = calls1n[i], &y = calls2n[i]; const bool stk = x.a4 | x.a5, fl = x.f0 | x.f1;
-        auto instack = [](uint32_t v) { return v >= 0x0f000000u && v < 0x10000000u; };   // both point into the stack (a local passed by address): the frames differ by design
+        auto instack = [&](uint32_t v) { return (v >= 0x0f000000u && v < 0x10000000u) || (v < c0.r[13] + 0x1000 && v + 0x4000 >= c0.r[13]); };   // both point into the stack (a local passed by address): the frames differ by design
         auto diff = [&](uint32_t a, uint32_t b) { return a != 0 && a != b && !(instack(a) && instack(b)); };   // an argument the override left at 0 is 'not passed': the original may leave anything there
         bool ext = false; for (int k = 0; k < 12; ++k) ext |= diff(x.x[k], y.x[k]);
         if (ext || x.addr != y.addr || diff(x.a0, y.a0) || diff(x.a1, y.a1) || diff(x.a2, y.a2) || diff(x.a3, y.a3) || (stk && (diff(x.a4, y.a4) || diff(x.a5, y.a5))) || (fl && (diff(x.f0, y.f0) || diff(x.f1, y.f1)))) { calls_ok = false; bad_call = i; }
@@ -2891,7 +2892,8 @@ void shadow_run(CPU& c, OverrideFn fn, const char* name, uint32_t addr) {
     else if (c1.r[0] != c2.r[0]) { ++st.r0_bad; if (st.r0_bad <= maxrep) { printf("shadow note %s call %llu: r0 override %08x original %08x (a void function leaves r0 undefined)\n", name, st.calls, c1.r[0], c2.r[0]); fflush(stdout); } }
     c.pc = c0.r[14]; c.r[14] = c0.r[14];      // continue as if the function returned normally (memory and registers are the original's)
 }
-static struct ShadowReport { ~ShadowReport() { for (auto& kv : g_shadow_stats) printf("shadow %-28s %llu calls, %llu checked, %llu memory mismatches, %llu register mismatches, %llu call mismatches, %llu r0 differences, %llu blocked (not verified)\n", kv.first.c_str(), kv.second.calls, kv.second.checked, kv.second.mem_bad, kv.second.reg_bad, kv.second.call_bad, kv.second.r0_bad, kv.second.blocked); } } g_shadow_report;
+static struct ShadowReport { ~ShadowReport() { for (auto& kv : g_shadow_sites) { printf("returns %s:", kv.first.c_str()); for (uint32_t a : kv.second) printf(" %x", a); printf("\n"); }
+    for (auto& kv : g_shadow_stats) printf("shadow %-28s %llu calls, %llu checked, %llu memory mismatches, %llu register mismatches, %llu call mismatches, %llu r0 differences, %llu blocked (not verified)\n", kv.first.c_str(), kv.second.calls, kv.second.checked, kv.second.mem_bad, kv.second.reg_bad, kv.second.call_bad, kv.second.r0_bad, kv.second.blocked); } } g_shadow_report;
 
 static LONG WINAPI crash(EXCEPTION_POINTERS* e) {
     if (e->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && cur) {

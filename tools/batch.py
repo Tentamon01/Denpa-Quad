@@ -55,8 +55,17 @@ seen = {}
 for l in open(f'build/b{nnn}.log', encoding='utf-8', errors='replace'):
     m = re.match(r'shadow (sub_\w+)\s+(\d+) calls, (\d+) checked, (\d+) memory mismatches, (\d+) register mismatches, (\d+) call mismatches, (\d+) r0 differences, (\d+) blocked', l)
     if m: seen[m.group(1)] = tuple(map(int, m.groups()[1:]))
-good = [a for a, n in names if n in seen and seen[n][1] > 0 and not any(seen[n][2:])]
-bad = [(n, seen[n]) for a, n in names if n in seen and any(seen[n][2:])]
+sys.path.insert(0, 'tools'); import draft as D
+void = {f'sub_{a:06X}' for a in D.void_functions(1)}           # nobody reads the result: whatever is left in r0 does not matter
+seen = {n: (v[:5] + (0,) + v[6:] if n in void else v) for n, v in seen.items()}
+sites = {m.group(1): [int(x, 16) for x in m.group(2).split()] for m in re.finditer(r'(?m)^returns (sub_\w+):((?: [0-9a-f]+)*)', txt)}
+isf = D.float_returns(1); wrong = {}
+for a, n in names:
+    b = set().union(*[D.results_read_at(1, int(a, 16), lr, int(a, 16) in isf) for lr in sites.get(n, [])] or [set()])
+    if b: wrong[n] = sorted(b)
+log('a caller reads another result register:', wrong)
+good = [a for a, n in names if n in seen and seen[n][1] > 0 and not any(seen[n][2:]) and n not in wrong]
+bad = [(n, seen[n]) for a, n in names if n in seen and (any(seen[n][2:]) or n in wrong)]
 never = [n for a, n in names if n not in seen or seen[n][1] == 0]
 open(sk, 'w').write(' '.join(sorted(set(old) | {n[4:] for n in never} | {n[4:] for n, _ in bad})))
 m = re.search(r'stopped at .*', open(f'build/b{nnn}.log', encoding='utf-8', errors='replace').read()); log('run:', m.group(0) if m else 'CRASHED (no end report)')
