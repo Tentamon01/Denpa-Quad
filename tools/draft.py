@@ -335,7 +335,10 @@ _inputs = {}
 def inputs(game, t):
     """(float registers s0..s15 the function at t reads before writing them, number of stack arguments, True if the address of a stack argument is taken)"""
     if game not in _inputs: _inputs[game] = _all_inputs(game)
-    return _inputs[game].get(t, (frozenset(), 0, False))
+    return _inputs[game].get(t, (frozenset(), 0, False, frozenset(range(4))))[:3]
+def int_inputs(game, t):
+    """which of r0..r3 the function at t reads before writing them"""
+    inputs(game, t); return _inputs[game].get(t, (0, 0, 0, frozenset(range(4))))[3]
 
 def _all_inputs(game):
     import pickle
@@ -343,15 +346,10 @@ def _all_inputs(game):
     if os.path.exists(path): return pickle.load(open(path, 'rb'))
     code = read_code(game); probe = Func.__new__(Func); probe.game = game; starts = list(probe.starts()); todo = list(starts); info = {}; seen = set(todo)
     retf = float_returns(game)
+    NUM = {**{f's{n}': n for n in range(16)}, **{f'r{n}': 100 + n for n in range(4)}}                      # s0..s15 = 0..15, r0..r3 = 100..103
     def sregs(i):
-        rd, wr = set(), set()
-        for o in i.operands:
-            if o.type != ARM_OP_REG: continue
-            rs = [SREG[o.reg]] if o.reg in SREG else [2 * DREG[o.reg], 2 * DREG[o.reg] + 1] if o.reg in DREG else []
-            rs = [x for x in rs if x < 16]
-            if o.access & CS_AC_READ: rd.update(rs)
-            if o.access & CS_AC_WRITE: wr.update(rs)
-        return rd, wr
+        if i.id in (ARM_INS_B, ARM_INS_BL, ARM_INS_BX, ARM_INS_BLX) or is_return(i): return {NUM[x] for x in _reg_list(i.op_str) if x in NUM} if i.id in (ARM_INS_BX, ARM_INS_BLX) else set(), set()
+        R, W = _operand_regs(i.mnemonic, i.op_str); return {NUM[x] for x in R if x in NUM}, {NUM[x] for x in W if x in NUM}
     while todo:
         t = todo.pop(); fn = Func.__new__(Func); fn.game = game; fn.start = t; fn.code = code
         if not (BASE <= t < BASE + len(code) - 4) or t & 3: continue
@@ -366,13 +364,13 @@ def _all_inputs(game):
                 if tgt in fn.insns: suc = [tgt] + ([a + 4] if c else [])
                 else: call = tgt; suc = [a + 4] if c else []
             elif is_return(i):
-                if t in retf: rd = rd | {0}
+                rd = {0} if t in retf else {100}
                 suc = [a + 4] if c else []
-            elif i.id == ARM_INS_BX: suc = [a + 4] if c else []
+            elif i.id == ARM_INS_BX: call = -1; suc = [a + 4] if c else []
             else:
                 jt = jump_table(code, i)
                 if jt is not None:
-                    pv = fn.insns.get(a - 4); n = pv.operands[1].imm if pv is not None and pv.mnemonic.startswith('cmp') and pv.operands[1].type == ARM_OP_IMM else 8
+                    n = (table_size(fn.insns, a) or 8) - 1
                     suc = [word(code, a + 8 + 4 * k) for k in range(n + 1)] + [a + 4]
             if call is not None and call > 0 and tgt is not None and call not in seen: seen.add(call); todo.append(call)
             rows[a] = (frozenset(rd), frozenset(wr) if not c else frozenset(), call, tgt is not None and call is not None, suc, c)
@@ -399,7 +397,7 @@ def _all_inputs(game):
             for a in order:
                 rd, wr, call, tail, suc, c = rows[a]; o = frozenset().union(*[lin.get(x, frozenset()) for x in suc]) if suc else frozenset()
                 if call is not None:
-                    inn = live.get(call, frozenset()) | (o if tail or c else frozenset())
+                    inn = live.get(call, frozenset({100, 101, 102, 103})) | (o if tail or c else frozenset())
                 else: inn = rd | (o - wr)
                 if inn != lin[a]: lin[a] = inn; ch = True
         ns = max([nstk[t]] + [nstk[r[2]] for r in rows.values() if r[3] and r[2] in nstk])
@@ -407,7 +405,7 @@ def _all_inputs(game):
             live[t] = lin[t]; nstk[t] = ns
             for u in users[t]:
                 if u not in inq: work.append(u); inq.add(u)
-    out = {t: (live[t], nstk[t], info[t][2]) for t in info}
+    out = {t: (frozenset(x for x in live[t] if x < 16), nstk[t], info[t][2], frozenset(x - 100 for x in live[t] if x >= 100)) for t in info}
     pickle.dump(out, open(path, 'wb')); return out
 
 # ------------------------------------------------------------------ discovery
@@ -431,6 +429,20 @@ def jump_table(code, i):
     if m.type != ARM_OP_MEM or m.mem.base != ARM_REG_PC or m.mem.index == 0: return None
     return m
 
+def table_size(insns, a):
+    """entries of the jump table read at a: from the `cmp index, #N` whose flags the conditional load uses; None if it cannot be found"""
+    i = insns[a]; idx = i.operands[1].mem.index
+    for k in range(1, 12):
+        p = insns.get(a - 4 * k)
+        if p is None or branch_target(p) is not None or is_return(p) or p.id in (ARM_INS_BL, ARM_INS_BLX): return None
+        if p.mnemonic.startswith('cmp'):
+            o = p.operands
+            if o[0].reg != idx or o[1].type != ARM_OP_IMM or p.cc != ARM_CC_AL: return None
+            return o[1].imm if i.cc == ARM_CC_LO else o[1].imm + 1 if i.cc == ARM_CC_LS else None
+        if p.update_flags: return None
+        if any(o.type == ARM_OP_REG and o.reg == idx and o.access & CS_AC_WRITE for o in p.operands): return None
+    return None
+
 def discover(code, start, known_starts):
     insns = {}; addr = start; maxt = start; end = None
     next_start = min([s for s in known_starts if s > start], default=start + 0x4000)
@@ -446,9 +458,7 @@ def discover(code, start, known_starts):
         jt = jump_table(code, i)
         if jt is not None:
             # table entries follow at addr + 8 until the first word that is not inside the function: bounded by the compare before it
-            prev = insns.get(addr - 4); n = None
-            if prev is not None and prev.mnemonic.startswith('cmp') and prev.operands[1].type == ARM_OP_IMM: n = prev.operands[1].imm
-            if n is None: n = 8
+            n = table_size(insns, addr) or 8
             for k in range(n):
                 maxt = max(maxt, word(code, addr + 8 + 4 * k))
         addr += 4
@@ -544,7 +554,8 @@ class Func:
                     a = nxt; continue
                 jt = jump_table(s.code, i)
                 if jt is not None:
-                    prev = ins.get(a - 4); n = prev.operands[1].imm if prev is not None and prev.mnemonic.startswith('cmp') and prev.operands[1].type == ARM_OP_IMM else 8
+                    n = table_size(ins, a)
+                    if n is None: n = 8; s.nosize = True
                     tl = [word(s.code, a + 8 + 4 * k) for k in range(n)]
                     targets[a] = (jt, tl)
                     for x in tl: lead.add(x); addt(x)
@@ -698,14 +709,16 @@ class Lift:
             if esc: fn.warn.append(f'{s.addr:06x} unsupported call of {t:06x}: takes the address of its stack arguments')
         try: names = sig_names(floats, nstack, 4)
         except ValueError: fn.warn.append(f'{s.addr:06x} unsupported: too many arguments'); names = SIG_ORDER[:4]
-        cur = fn.frame_size + fn.spd.get(s.addr, 0); ints = s.call_args(None, 4 if fn.full else fn.nparams); out = []
+        cur = fn.frame_size + fn.spd.get(s.addr, 0); ints = s.call_args(None, 4 if fn.full else fn.nparams); out = []; need = int_inputs(game, t) if t is not None else set()
         for nm in names:
             k = int(nm[1:])
-            if nm[0] == 'r': out.append(ints[k] if k < len(ints) else C(0))
+            if nm[0] == 'r': out.append(ints[k] if k < len(ints) and (t is None or k in need) else C(0))
             elif nm[0] == 'f': out.append(s.rf(k) if k in floats else F(0.0))
             else: out.append(E('raw', f'*G<u32>(fr + {cur + 4 * (k - 4)})') if k - 4 < nstack else C(0))
         while len(out) > (0 if len(names) > 4 else 99) and out[-1].k == 'c' and False: out.pop()
-        if len(names) == 4: out = out[:max(len(ints), 0)]
+        if len(names) == 4:
+            out = out[:len(ints)]
+            while out and t is not None and len(out) - 1 not in need: out.pop()
         return out
 
     def tail(s, t):
@@ -923,10 +936,19 @@ class Lift:
             if i.writeback and base not in (13, 15): s.wr(base, newb)
             return False
         if n in (ARM_INS_LDRD, ARM_INS_STRD):
-            rt = R(0); addr = s.memaddr(i, ops[2])
+            rt = R(0); base = REGN.get(ops[2].mem.base)
+            if len(ops) > 3:                                                        # post-indexed: [base], #n
+                addr = s.rd(base); newb = simp('-' if ops[3].subtracted else '+', addr, s.opval(ops[3]))
+            else: addr = newb = s.memaddr(i, ops[2])
             if n == ARM_INS_LDRD: s.wr(rt, s.ld('u32', addr)); s.wr(rt + 1, s.ld('u32', simp('+', addr, C(4))))
             else:
                 s.emit(f'*G<u32>({addr.render()}) = {s.rd(rt).render()};'); s.emit(f'*G<u32>({simp("+", addr, C(4)).render()}) = {s.rd(rt + 1).render()};')
+                off = 0 if (addr.k == 't' and addr.a == 'fr') else (addr.args[1].a if addr.k == 'op' and addr.a == '+' and addr.args[0].k == 't' and addr.args[0].a == 'fr' and addr.args[1].k == 'c' else None)
+                if off is not None: fn.stk[off] = fn.stk[off + 4] = 1
+            if i.writeback or i.post_index:
+                if base == 13: fn.warn.append(f'{s.addr:06x} unsupported stack pointer write-back')
+                if n == ARM_INS_LDRD and base in (rt, rt + 1): fn.warn.append(f'{s.addr:06x} unsupported ldrd write-back')
+                s.wr(base, newb)
             return False
         if n in (ARM_INS_PUSH, ARM_INS_POP):
             regs = [REGN.get(o.reg) for o in ops]
@@ -1069,6 +1091,7 @@ Func.match_vcall = _match_vcall
 def lift_function(fn, pass_params):
     fn.nparams = pass_params; fn.tdefs = {}; fn.temps = []; fn.ntemp = 0; fn.warn = []; fn.stk = {}
     fn.scan_sp(); fn.build_blocks()
+    if getattr(fn, 'nosize', False): fn.warn.append('unsupported: size of a jump table unknown')
     order = fn.order; blocks = fn.blocks; lifts = {}
     for k, a in enumerate(order):
         b = blocks[a]
