@@ -2669,16 +2669,19 @@ static void hook_init() {
 }
 // DENPA_PROBE=<hex fn>:<hex a0>:<hex a1>:<hex a2>:<hex a3>:<f0>:<f1>[;...] (with DENPA_PROBE_FROM=<vblank>): calls those guest functions once from the running thread.
 // With DENPA_SHADOW=1 this shadow-verifies decompiled functions the normal run never reaches (the arguments must point at valid memory).
-struct ProbeCall { uint32_t fn, a[4]; float f[2]; bool done; bool deref[4]; bool last[4]; bool base[4]; std::vector<std::pair<uint32_t, uint32_t>> pokes; std::vector<char> poke_base; };
+struct ProbeCall { uint32_t fn, a[4]; float f[2]; bool done; bool deref[4]; bool last[4]; bool base[4]; uint32_t off[4]; bool abs_poke, restore; std::vector<std::pair<uint32_t, uint32_t>> pokes; std::vector<char> poke_base; };
 // An argument written $ is the previous probe's result, % the result of the first probe (a block allocated for the test). An entry written @<off>=<value>,... pokes
-// 32-bit words at <off> from the first probe's result (a value written %+<hex> is that address plus an offset; the entry makes no call).
+// 32-bit words at <off> from the first probe's result (a value written %+<hex> is that address plus an offset; the entry makes no call). @!<addr>=... pokes absolute
+// guest addresses instead (to set a global). An argument %+<hex> is the first probe's result plus an offset.
 static std::vector<ProbeCall> g_probes;
+static std::map<uint32_t, uint32_t> g_saved_pokes;
 static void probe_init() {
     const char* e = getenv("DENPA_PROBE"); if (!e) return;
     for (const char* p = e; *p; ) {
         ProbeCall pc{}; char* q = (char*)p;
         if (*q == '@') {
-            ++q;
+            ++q; if (*q == '!') { pc.abs_poke = true; ++q; }
+            if (*q == 'R') { pc.restore = true; ++q; g_probes.push_back(pc); p = q; if (*p == ';') ++p; else break; continue; }   // @R: put back every absolute poke
             for (;;) {
                 const uint32_t off = strtoul(q, &q, 16); if (*q != '=') break; ++q;
                 bool rel = false; if (*q == '%') { rel = true; ++q; if (*q == '+') ++q; }
@@ -2691,7 +2694,7 @@ static void probe_init() {
         for (int i = 0; i < 4 && *q == ':'; ++i) {
             char* t = q + 1;
             if (*t == '$') { pc.last[i] = true; q = t + 1; continue; }
-            if (*t == '%') { pc.base[i] = true; q = t + 1; continue; }
+            if (*t == '%') { pc.base[i] = true; q = t + 1; if (*q == '+') pc.off[i] = strtoul(q + 1, &q, 16); continue; }
             if (*t == '*') { pc.deref[i] = true; ++t; }
             pc.a[i] = strtoul(t, &q, 16);
         }
@@ -2705,12 +2708,14 @@ static void probe_check(CPU& c) {
     if (vblanks < from || c.pc < TEXT_BASE || c.pc >= TEXT_BASE + TEXT_CHUNKS * CHUNK_BYTES) return;
     for (ProbeCall& p : g_probes) if (!p.done) {
         p.done = true;
+        if (p.restore) { for (auto& kv : g_saved_pokes) ST32(kv.first, kv.second); g_saved_pokes.clear(); continue; }
         if (!p.pokes.empty()) {
-            for (size_t i = 0; i < p.pokes.size(); ++i) ST32(first_result + p.pokes[i].first, p.poke_base[i] ? first_result + p.pokes[i].second : p.pokes[i].second);
+            if (p.abs_poke) for (auto& pk : p.pokes) if (!g_saved_pokes.count(pk.first)) g_saved_pokes[pk.first] = LD32(pk.first);
+            for (size_t i = 0; i < p.pokes.size(); ++i) ST32((p.abs_poke ? 0u : first_result) + p.pokes[i].first, p.poke_base[i] ? first_result + p.pokes[i].second : p.pokes[i].second);
             continue;
         }
         CPU* prev = g_ov_cpu; g_ov_cpu = &c;
-        uint32_t av[4]; for (int i = 0; i < 4; ++i) av[i] = p.base[i] ? first_result : p.last[i] ? last_result : p.deref[i] ? LD32(p.a[i]) : p.a[i];
+        uint32_t av[4]; for (int i = 0; i < 4; ++i) av[i] = p.base[i] ? first_result + p.off[i] : p.last[i] ? last_result : p.deref[i] ? LD32(p.a[i]) : p.a[i];
         uint32_t r = guest_call(p.fn, av[0], av[1], av[2], av[3], p.f[0], p.f[1], 0, 0);
         g_ov_cpu = prev; last_result = r; if (!have_first) { first_result = r; have_first = true; }
         printf("[probe v%u] %08x(%08x %08x %08x %08x) -> %08x\n", vblanks, p.fn, av[0], av[1], av[2], av[3], r); fflush(stdout);
