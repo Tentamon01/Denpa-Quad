@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """One unattended cycle of machine-generated drafts:  python tools/batch.py <NNN> <count> [--skip hex,hex]
+(count "redo": generate and check the functions already in the file again, after a generator change)
 pick the smallest undecompiled functions the title run executes -> tools/autogen.py -> build decomp + recomp -> shadow-run them in the title run ->
 keep only the functions with 0 mismatches over >= 1 call (regenerate the file with exactly those) -> rebuild. Report in build/batch_<NNN>.txt."""
 import sys, os, re, subprocess, glob
-nnn, count = sys.argv[1], int(sys.argv[2]); skip = ''
+nnn = sys.argv[1]; redo = sys.argv[2] == 'redo'; count = 0 if redo else int(sys.argv[2]); skip = ''
 if '--skip' in sys.argv: skip = sys.argv[sys.argv.index('--skip') + 1]
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); os.chdir(root)
 out = f'decomp/src/game1/auto_{nnn}.cpp'; rep = open(f'build/batch_{nnn}.txt', 'w', encoding='utf-8')
@@ -20,8 +21,9 @@ def build():
 sk = 'build/batch_skip.txt'
 old = open(sk).read().split() if os.path.exists(sk) else []
 env = dict(os.environ); env['SKIP'] = ','.join([x for x in [skip] + old if x])
+what = re.findall(r'^GFUNC\(0x([0-9a-f]+)', open(out, encoding='utf-8').read(), re.M) if redo else ['--pick', str(count)]
 if os.path.exists(out): os.remove(out)
-r = run([sys.executable, '-I', 'tools/autogen.py', '1', out, '--pick', str(count)], env=env); log(r.stdout.strip().split('\n')[-2] if r.stdout.strip() else r.stderr[-500:])
+r = run([sys.executable, '-I', 'tools/autogen.py', '1', out] + what, env=env); log(r.stdout.strip().split('\n')[-2] if r.stdout.strip() else r.stderr[-500:])
 errs = build()
 if errs: log('BUILD ERRORS', *errs[:8]); sys.exit(1)
 names = re.findall(r'GFUNC\(0x([0-9a-f]+), (?:u32|float), (sub_[0-9A-F]+)', open(out, encoding='utf-8').read())
@@ -71,5 +73,7 @@ chk = sum(seen[n][1] for a, n in names if a in good); thin = sum(seen[n][1] < 3 
 frames = re.search(r'stopped at emulated [\d.]+s, (\d+) vblanks', txt).group(1)
 p = 'decomp/PLAN.md'; t = open(p, encoding='utf-8', newline='').read(); head = '| auto_' ; k = t.rindex(head); k = t.index('\n', k) + 1
 row = f'| auto_{nnn}.cpp | {len(good)} | {int(frames):,} frames, {tot:,} calls, {chk:,} of them checked ({thin} functions with fewer than 3 checks) | 0 differences; integration ok |'
-if f'| auto_{nnn}.cpp' not in t: open(p, 'w', encoding='utf-8', newline='').write(t[:k] + row + ('\r\n' if '\r\n' in t else '\n') + t[k:])
+if f'| auto_{nnn}.cpp' in t: t = re.sub(r'(?m)^\| auto_%s\.cpp [^\r\n]*' % nnn, lambda m: row, t)
+else: t = t[:k] + row + ('\r\n' if '\r\n' in t else '\n') + t[k:]
+open(p, 'w', encoding='utf-8', newline='').write(t)
 log(row)

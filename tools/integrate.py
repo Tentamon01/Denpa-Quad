@@ -11,17 +11,19 @@ def ok(sel):
     t = open('build/bis.log', encoding='utf-8', errors='replace').read(); m = re.search(r'stopped at emulated [\d.]+s, (\d+) vblanks', t)
     return bool(m) and int(m.group(1)) >= need and 'ACCESS VIOLATION' not in t and 'did not' not in t
 bad = []
-while True:
-    sel = [n for n in names if n not in bad]
-    if ok(sel): break
-    lo, hi = 0, len(sel)                       # sel[:lo] works, sel[:hi] fails
-    while hi - lo > 1:
-        mid = (lo + hi) // 2
-        if ok(sel[:mid]): lo = mid
-        else: hi = mid
-    bad.append(sel[hi - 1]); print('breaks the run:', sel[hi - 1], flush=True)
-    if len(bad) > 25: break
-# long run of what is left
-if len(bad) <= 25:
-    limit, need = '60', 2000; good = ok([n for n in names if n not in bad]); print('long run:', 'ok' if good else 'FAILS')
+def hunt():
+    """drop functions until the run passes at the current length"""
+    while len(bad) <= 25:
+        sel = [n for n in names if n not in bad]
+        if ok(sel): return True
+        lo, hi = 0, len(sel)                   # sel[:lo] works, sel[:hi] fails
+        while hi - lo > 1:
+            mid = (lo + hi) // 2
+            if ok(sel[:mid]): lo = mid
+            else: hi = mid
+        bad.append(sel[hi - 1]); print('breaks the run:', sel[hi - 1], f'(run of {limit} s)', flush=True)
+    return False
+good = hunt()                                  # short runs first (boot), then the long one: title and menu
+if good: limit, need = '60', 2000; good = hunt()
+print('long run:', 'ok' if good else 'FAILS')
 print('bad:', ','.join(b[4:] for b in bad) or 'none', 'of', len(names))

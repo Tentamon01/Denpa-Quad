@@ -255,9 +255,17 @@ CC_NAMES = {ARM_CC_EQ: 'eq', ARM_CC_NE: 'ne', ARM_CC_HS: 'hs', ARM_CC_LO: 'lo', 
 def cond_expr(cc, fl):
     """boolean expression for condition code `cc` given the flag state `fl` = (kind, a, b)"""
     if cc in (ARM_CC_AL, 0): return None
-    n = CC_NAMES.get(cc)
+    return cond_named(CC_NAMES.get(cc), fl)
+
+def cond_named(n, fl):
     if fl is None: return E('raw', f'/*unsupported: flags of an earlier block*/ false')
     kind, a, b = fl
+    if kind == 'either':                      # a conditional compare: (condition it ran under, flags it set, flags before it)
+        new, old = cond_named(n, b[0]), cond_named(n, b[1]); c = a.render(); o = old.render()
+        if o == c: return O('&&', a, new)                     # not run: the old condition is the opposite of a = false
+        if o == negate(a).render(): return O('||', old, new)
+        return O('sel', a, new, old)
+    if kind == 'named': return a(n)           # flags of an earlier block that are saved condition by condition
     if kind == 'cmp':
         d = {'eq': O('==', a, b), 'ne': O('!=', a, b), 'hs': O('>=', a, b), 'lo': O('<', a, b), 'hi': O('>', a, b), 'ls': O('<=', a, b),
              'ge': O('sge', a, b), 'lt': O('slt', a, b), 'gt': O('sgt', a, b), 'le': O('sle', a, b),
@@ -393,7 +401,7 @@ def u2f(e):
 class Lift:
     """lifts one block: statements in St form, registers as expressions over the block-entry values"""
     def __init__(s, fn, blk, fl_in):
-        s.fn, s.b = fn, blk; s.env = {}; s.st = []; s.fl = fl_in; s.addr = 0; s.cond = None; s.call_clobber = set(); s.reads = set(); s.writes = set(); s.entry_reads = set(); s.fwritten = set()
+        s.fn, s.b = fn, blk; s.env = {}; s.st = []; s.fl = s.fl0 = fl_in; s.fl0_used = False; s.addr = 0; s.cond = None; s.call_clobber = set(); s.reads = set(); s.writes = set(); s.entry_reads = set(); s.fwritten = set()
         s.defined_since_call = set(); s.ret = None; s.exit = None
 
     # -- registers
@@ -537,11 +545,13 @@ class Lift:
         for a in s.b.addrs:
             i = fn.insns[a]; s.addr = a; fl_before = s.fl
             s.cond = cond_expr(i.cc, s.fl)
+            if s.cond is not None and s.fl0 is not None and _holds(s.fl, s.fl0): s.fl0_used = True
             snap = dict(s.env) if s.cond is not None else None
             st0 = len(s.st)
             ended = s.insn(i)
             if s.cond is not None:                                          # conditional execution: registers written become selects
                 c = s.cond
+                if s.fl is not fl_before: s.fl = ('either', c, (s.fl, fl_before))
                 for k in list(s.env):
                     if snap.get(k) is not s.env[k]:
                         old = snap.get(k) or (E('r', k[1]) if k[0] == 'r' else E('s', k[1], ty='f'))
@@ -819,12 +829,30 @@ def lift_function(fn, pass_params):
         fl0 = None
         if fl_in:
             pb = fl_in[1]; nm = f'fl_{pb.start:x}'; kind, x, y = pb.fl_out
-            fl0 = (kind, T(nm + 'a'), T(nm + 'b') if y is not None else None)
+            if kind in ('either', 'named'):
+                def want(n, pb=pb, nm=nm):
+                    if n not in pb.fl_named: pb.fl_named[n] = cond_named(n, pb.fl_out)
+                    return T(f'{nm}_{n}')
+                fl0 = ('named', want, None)
+            else: fl0 = (kind, T(nm + 'a'), T(nm + 'b') if y is not None else None)
             pb.fl_used_by.append(b)
-        L = Lift(fn, b, fl0); L.run(); lifts[a] = L
+        b.fl_named = {}; L = Lift(fn, b, fl0); L.run(); lifts[a] = L; b.fl0 = fl0
         b.lift = L; b.fl_out = L.fl; b.fall = L.exit is None or (L.exit[0] == 'cond') or (L.exit[0] in ('ret', 'jreg', 'table') and L.exit[-1] is not None)
         b.fl_used_by = getattr(b, 'fl_used_by', [])
+    # inherited flags are only those of the block right before: wrong if the block is also reached by a branch
+    preds = collections.defaultdict(set)
+    for k, a in enumerate(order):
+        ex = blocks[a].lift.exit; nxt = order[k + 1] if k + 1 < len(order) else None
+        ts = [nxt] if ex is None else [ex[1]] if ex[0] == 'goto' else [ex[2], nxt] if ex[0] == 'cond' else list(fn.jt[ex[1]][1]) + [nxt] if ex[0] == 'table' else [nxt] if ex[-1] is not None else []
+        for t in ts: preds[t].add(a)
+    needs = False                                                  # does the next block need the flags this one hands on?
+    for k in range(len(order) - 1, -1, -1):
+        b = blocks[order[k]]; needs = b.fl0 is not None and (b.lift.fl0_used or (needs and _holds(b.fl_out, b.fl0)))
+        if needs and preds[order[k]] - {order[k - 1]}: fn.warn.append(f'{order[k]:06x} unsupported: flags from more than one predecessor')
     return lifts
+
+def _holds(fl, fl0):
+    return fl is fl0 or (fl is not None and fl[0] == 'either' and any(_holds(x, fl0) for x in fl[2]))
 
 def _prep_blocks(fn):
     for a, b in fn.blocks.items():
@@ -862,8 +890,10 @@ def block_text(fn, b, wanted_flags):
     flagsave = []
     if b.fl_out is not None and b in wanted_flags:
         kind, x, y = b.fl_out; nm = f'fl_{b.start:x}'
-        flagsave.append(St(f'{nm}a = {x.render()};'))
-        if y is not None: flagsave.append(St(f'{nm}b = {y.render()};'))
+        if kind in ('either', 'named'):
+            for n, e in b.fl_named.items(): flagsave.append(St(f'{nm}_{n} = {e.render()};')); fn.temps.append(('bool', f'{nm}_{n}'))
+        else: flagsave.append(St(f'{nm}a = {x.render()};'))
+        if y is not None and kind not in ('either', 'named'): flagsave.append(St(f'{nm}b = {y.render()};'))
     term = ('fall',)
     if ex is None: out += flagsave + writeback()
     elif ex[0] == 'goto':
