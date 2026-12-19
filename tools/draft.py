@@ -215,7 +215,7 @@ class Func:
         s.game = game; s.start = start; s.code = read_code(game); s.known = load_known(game)
         s.name = name or f'fn_{start:06x}'; s.ntemp = 0; s.temps = []; s.warn = []
         s.insns, s.end = discover(s.code, start, s.starts())
-        s.frame_size = 0; s.uses_frame = False; s.spd = {start: 0}; s.tdefs = {}; s.nparams = 0
+        s.frame_size = 0; s.uses_frame = False; s.spd = {start: 0}; s.tdefs = {}; s.nparams = 0; s.stk = {}
 
     def starts(s):
         import pickle, bisect
@@ -399,6 +399,10 @@ class Lift:
                     if ('s', n) in s.defined_since_call: fargs.append(s.rf(n))
                 if fargs: args = args + [f for f in fargs]
             ret = known[2] if known else 'u32'
+            cur = fn.frame_size + fn.spd.get(s.addr, 0)
+            if known is None and (cur in fn.stk or cur + 4 in fn.stk):                      # arguments 5 and 6 were stored at the stack pointer
+                while len(args) < 4: args.append(C(0))
+                args += [F(0.0), F(0.0), E('raw', f'*G<u32>(fr + {cur})'), E('raw', f'*G<u32>(fr + {cur + 4})')]
             argtext = ', '.join(a.render() for a in args)
             if ret in ('void',):
                 s.emit(f'{name}({argtext});'); res = None
@@ -476,7 +480,8 @@ class Lift:
             if i.update_flags: s.setflags('cmp', b, a)
             s.wr(rd, r); return False
         if n in (ARM_INS_ADC, ARM_INS_SBC, ARM_INS_RSC):
-            a = s.rd(R(1)); b = val(2); r = E('raw', f'/*{i.mnemonic}*/ ({a.render(False)} {"+" if n == ARM_INS_ADC else "-"} {b.render(False)} + carry)'); s.wr(R(0), r); return False
+            a = s.rd(R(1)); b = val(2); r = E('raw', f'/*{i.mnemonic}*/ ({a.render(False)} {"+" if n == ARM_INS_ADC else "-"} {b.render(False)} + carry)'); s.wr(R(0), r)
+            fn.warn.append(f'{s.addr:06x} unsupported {i.mnemonic} (carry flag is not tracked)'); return False
         if n == ARM_INS_BIC:
             a = s.rd(R(1)); b = val(2); r = simp('&', a, O('not', b)) if b.k != 'c' else simp('&', a, C(~b.a)); 
             if i.update_flags: s.setflags('res', r)
@@ -560,6 +565,9 @@ class Lift:
                 v = s.rd(rt)
                 if rt == 15: v = C(s.addr + 12)
                 s.emit(f'*G<{st[n]}>({addr.render()}) = {v.render()}{"" if st[n] == "u32" else ""};')
+                if n == ARM_INS_STR:
+                    off = 0 if (addr.k == 't' and addr.a == 'fr') else (addr.args[1].a if addr.k == 'op' and addr.a == '+' and addr.args[0].k == 't' and addr.args[0].a == 'fr' and addr.args[1].k == 'c' else None)
+                    if off is not None: fn.stk[off] = v
             if i.writeback and base not in (13, 15): s.wr(base, newb)
             return False
         if n in (ARM_INS_LDRD, ARM_INS_STRD):
@@ -701,7 +709,7 @@ def _match_vcall(self, e):
 Func.match_vcall = _match_vcall
 
 def lift_function(fn, pass_params):
-    fn.nparams = pass_params; fn.tdefs = {}; fn.temps = []; fn.ntemp = 0; fn.warn = []
+    fn.nparams = pass_params; fn.tdefs = {}; fn.temps = []; fn.ntemp = 0; fn.warn = []; fn.stk = {}
     fn.scan_sp(); fn.build_blocks()
     order = fn.order; blocks = fn.blocks; lifts = {}
     for k, a in enumerate(order):
@@ -747,7 +755,8 @@ def block_text(fn, b, wanted_flags):
                 for nm, e, k, n in ready: res.append(St(f'{nm} = {e.render()};'))
                 pend = [a for a in pend if a not in ready]; continue
             nm, e, k, n = pend[0]                                       # a cycle: break it with a temp
-            res.append(St(f'{"float" if k == "s" else "u32"} sv_{nm} = {e.render()};')); pend = pend[1:] + [(nm, E('raw', f'sv_{nm}'), k, n)]
+            sv = f'sv_{b.start:x}_{nm}'; fn.temps.append(('float' if k == 's' else 'u32', sv))
+            res.append(St(f'{sv} = {e.render()};')); pend = pend[1:] + [(nm, E('raw', sv), k, n)]
         return res
     # flags a later block inherits are saved before the branch
     flagsave = []
@@ -763,7 +772,7 @@ def block_text(fn, b, wanted_flags):
         c = ex[1]; refs = {('r%d' if k == 'r' else 'f%d') % n for k, n in c.entry_regs(set())}
         wb = writeback(); wbn = ' '.join(x.text for x in wb)
         if any(re.search(r'\b%s = ' % r, wbn) for r in refs):
-            out.append(St(f'bool cnd_{b.start:x} = {c.render()};')); ctext = f'cnd_{b.start:x}'
+            out.append(St(f'cnd_{b.start:x} = {c.render()};')); ctext = f'cnd_{b.start:x}'; fn.temps.append(('bool', ctext))
         else: ctext = c.render()
         out += flagsave + wb; term = ('cond', ctext, ex[2], c)
     elif ex[0] == 'ret':
@@ -859,7 +868,7 @@ class Emitter:
                 s.w(ind, '}')
             i += 1
 
-def draft(game, addr, name=None, structure=True):
+def draft(game, addr, name=None, structure=True, full=False):
     fn = Func(game, addr, name)
     if not fn.insns: return f'// 0x{addr:06x} does not start with ARM code (data or Thumb): nothing to draft\n'
     lifts = lift_function(fn, 0)
@@ -916,7 +925,10 @@ def draft(game, addr, name=None, structure=True):
     for nmf in sorted(set(re.findall(r'\bfl_[0-9a-f]+[ab]\b', body))):
         if len(re.findall(r'\b%s\b' % nmf, body)) == 1: body = re.sub(r'(?m)^[ \t]*%s = [^\n]*\n' % nmf, '', body)
     # signature and declarations
-    plist = [f'u32 r{n}' for n in range(ni)] + [f'float f{n}' for n in flts]
+    if full:
+        if any(n != 0 for n in flts): raise ValueError('uses float parameters other than f0')
+        plist = [f'u32 r{n}' for n in range(4)] + ['float f0']; ni = 4; flts = [0]
+    else: plist = [f'u32 r{n}' for n in range(ni)] + [f'float f{n}' for n in flts]
     declared = set()
     for t, nm in fn.temps:
         if re.search(r'\b%s\b' % nm, body): declared.add((t, nm))
@@ -926,13 +938,14 @@ def draft(game, addr, name=None, structure=True):
     decl = []
     if locs_r: decl.append('u32 ' + ', '.join(f'r{n}{{}}' for n in locs_r) + ';')
     if locs_f: decl.append('float ' + ', '.join(f'f{n}{{}}' for n in locs_f) + ';')
-    for ty in ('u32', 'u64', 'float'):
+    for ty in ('u32', 'u64', 'float', 'bool'):
         names = [nm for t, nm in sorted(declared) if t == ty]
         if names: decl.append(f'{ty} ' + ', '.join(f'{x}{{}}' for x in names) + ';')
     fl = sorted(set(re.findall(r'\bfl_[0-9a-f]+[ab]\b', body)))
     if fl: decl.append('u32 ' + ', '.join(f'{x}{{}}' for x in fl) + ';')
-    if fn.frame_size and 'fr' in set(re.findall(r'\bfr\b', body)):
-        decl.append(f'u8 frame[{(fn.frame_size + 15) // 16 * 16}]; const u32 fr = addr_of(frame);')
+    if 'fr' in set(re.findall(r'\bfr\b', body)):
+        if fn.frame_size > 256: raise ValueError('stack frame larger than 256 bytes')
+        decl.append(f'const u32 fr = scratch_addr(0);   // local frame of {fn.frame_size} bytes (entry sp = fr + {fn.frame_size})')
     head = [f'// DRAFT of 0x{addr:06x} ({(fn.end - addr) // 4} instructions), machine-generated from the disassembly. Not final: types, names and structure are guesses.']
     for w_ in fn.warn: head.append(f'// WARNING: {w_}')
     calls = sorted(set(re.findall(r'\bsub_[0-9A-F]{6}\b', body)))
