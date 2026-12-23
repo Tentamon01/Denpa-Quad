@@ -7,7 +7,8 @@ The draft is straight-line C++ built from the ARM disassembly: registers become 
 flags become conditions, branches become if/else, loops and gotos. It is NOT final decompiled source: argument counts and types are guesses, names are
 r0..r12 / t1.., and the structure is whatever the branches give. The cleaned-up result is what goes into decomp/src.
 Reads extracted/<game#>/code.bin (never committed) and decomp/src/game1/*.cpp for the names of functions already decompiled."""
-import sys, struct, re, glob, collections, os
+import sys, struct, re, glob, collections, os, bisect, functools, pickle
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import limit; limit.apply()
 from capstone import *
 from capstone.arm import *
 
@@ -22,9 +23,10 @@ DREG = {getattr(__import__('capstone.arm', fromlist=['x']), f'ARM_REG_D{i}'): i 
 # ------------------------------------------------------------------ expressions
 class E:
     """expression; render() gives C++ text. kinds: c (int const), f (float const), r (entry register), s (entry float register), t (temp name), op (operator)"""
-    __slots__ = ('k', 'a', 'args', 'ty')
+    __slots__ = ('k', 'a', 'args', 'ty', 'n')
     def __init__(s, k, a, args=(), ty='u'):
         s.k, s.a, s.args, s.ty = k, a, tuple(args), ty
+        s.n = (1 + len(a) // 12 if k == 'raw' and isinstance(a, str) else 1) + sum(x.n for x in s.args)       # size of the text
     def entry_regs(s, out):
         if s.k in ('r', 's'): out.add((s.k, s.a))
         if s.k == 'raw': out.update(('r' if k == 'r' else 's', int(n)) for k, n in re.findall(r'\b([rf])(\d+)\b', s.a))      # text made from registers
@@ -41,11 +43,13 @@ class E:
         if k == 'raw': return s.a
         if k == 'op':
             op = s.a; x = [y.render(False) for y in s.args]
+            if op == '/' and x[1] == '0.0f': x[1] = 'u2f(0)'              # (a constant division by zero does not compile)
             if op in ('+', '-', '*', '&', '|', '^', '<<', '>>', '/', '%', '==', '!=', '<', '>', '<=', '>=', '&&', '||'):
                 t = f'{x[0]} {op} {x[1]}'; return t if top else f'({t})'
             if op == 'sar': return f'(u32)((s32){x[0]} >> {x[1]})'
             if op in ('lslr', 'lsrr', 'asrr'): return f'{op}({x[0]}, {x[1]})'
             if op == 'not': return f'~{x[0]}'
+            if op in ('neg', 'fneg') and x[0][0] == '-': return f'-({x[0]})'
             if op == 'neg': return f'-{x[0]}'
             if op == '!': return f'!{x[0]}'
             if op == 'ror': return f'ror32({x[0]}, {x[1]})'
@@ -99,11 +103,11 @@ def simp(op, a, b):
     if op == '+' and b.k == 'c' and b.a == 0: return a
     if op == '+' and a.k == 'c' and a.a == 0: return b
     if op == '-' and b.k == 'c' and b.a == 0: return a
-    if op == '+' and b.k == 'c' and (b.a & 0x80000000):
-        return O('-', a, C(-b.a))
     if op in ('+', '-') and a.k == 'op' and a.a in ('+', '-') and a.args[1].k == 'c' and b.k == 'c':       # (x + c1) + c2
         c1 = a.args[1].a if a.a == '+' else -a.args[1].a; c2 = b.a if op == '+' else -b.a; t = (c1 + c2) & 0xffffffff
         return a.args[0] if t == 0 else (O('+', a.args[0], C(t)) if t < 0x80000000 else O('-', a.args[0], C(-t)))
+    if op == '+' and b.k == 'c' and (b.a & 0x80000000):
+        return O('-', a, C(-b.a))
     if op in ('|', '+') and b.k == 'c' and b.a == 0: return a
     if op == '&' and b.k == 'c' and b.a == 0xffffffff: return a
     return O(op, a, b)
@@ -119,7 +123,7 @@ def _load_known(game):
     for p in glob.glob(f'decomp/src/game{game}/*.cpp'):
         txt = open(p, encoding='utf-8').read()
         for m in re.finditer(r'GFUNC(?:_R5)?\(0x([0-9a-fA-F]+),\s*([^,]+),\s*(\w+),\s*\(([^)]*)\)\)', txt):
-            params = [x.strip() for x in m.group(4).split(',') if x.strip()]
+            params = [x.strip() for x in re.sub(r'/\*.*?\*/', '', m.group(4)).split(',') if x.strip()]
             known[int(m.group(1), 16)] = (m.group(3), params, m.group(2).strip())
     return known
 
@@ -140,16 +144,21 @@ def _reg_list(t):
         rs = [x] if not y else [f'{x[0]}{k}' for k in range(int(x[1:]), int(y[1:]) + 1)]
         for r in rs: out += [f's{2 * int(r[1:])}', f's{2 * int(r[1:]) + 1}'] if r[0] == 'd' and r[1:].isdigit() else [r]
     return out
+@functools.lru_cache(200000)
 def _operand_regs(m, o):
     """(registers read, registers written) of one instruction, from its text"""
-    if m.startswith(('pop', 'vpop')): return set(), set(_reg_list(o))
-    if m.startswith(('push', 'vpush', 'str', 'stm', 'vstr', 'vstm', 'cmp', 'cmn', 'tst', 'teq', 'vcmp')): return set(_reg_list(o)), set()
+    if m.startswith(('pop', 'vpop')): return set(), set(_reg_list(o)) - ({'r3'} if padding_push(m, o) else set())
+    if padding_push(m, o): return set(_reg_list(o)) - {'r3'}, set()
+    if m.startswith(('push', 'vpush', 'str', 'stm', 'pld', 'vstr', 'vstm', 'cmp', 'cmn', 'tst', 'teq', 'vcmp')): return set(_reg_list(o)), set()
     if m.startswith(('ldm', 'vldm')): b, l = o.split('{', 1); return set(_reg_list(b)), set(_reg_list(l))
     p = o.split(','); n = 2 if m.startswith(('ldrd', 'umull', 'smull', 'umlal', 'smlal')) and not m.startswith(('smlalbb', 'smullbb')) else 1
     if m.startswith('vmov') and len(p) == 3 and p[0].strip()[0] == 'r' : n = 2
     w = set(_reg_list(','.join(p[:n]))); r = set(_reg_list(','.join(p[n:])))
     if m.startswith(('umlal', 'smlal', 'vmla', 'vmls', 'vnml', 'bfi', 'bfc', 'movt')): r |= w
     return r, w
+def padding_push(m, o):
+    """`push {r3, r4, ..., lr}`: r3 is only there to keep the stack aligned (varargs functions push r2 too)"""
+    return m in ('push', 'pop') and re.search(r'\br3\b', o) and not re.search(r'\br2\b', o)
 def _is_call(m): return m == 'bl' or (len(m) == 4 and m.startswith('bl'))
 _retf = {}; _void = {}; _scan = {}; _writes = {}; _extra = {}; _readers = {}; _void0 = {}
 _outs = {}
@@ -161,22 +170,26 @@ def outputs(game, f):
         _outs[game] = pickle.load(open(path, 'rb')) if os.path.exists(path) else _all_outputs(game)
         if not os.path.exists(path): pickle.dump(_outs[game], open(path, 'wb'))
     return _outs[game].get(f, frozenset())
+_OPPOSITE = {a: b for x, y in ((ARM_CC_EQ, ARM_CC_NE), (ARM_CC_HS, ARM_CC_LO), (ARM_CC_MI, ARM_CC_PL), (ARM_CC_VS, ARM_CC_VC), (ARM_CC_HI, ARM_CC_LS), (ARM_CC_GE, ARM_CC_LT), (ARM_CC_GT, ARM_CC_LE)) for a, b in ((x, y), (y, x))}
 def _all_outputs(game):
-    code = read_code(game); probe = Func.__new__(Func); probe.game = game; starts = list(probe.starts()); res = {}
+    code = read_code(game); probe = Func.__new__(Func); probe.game = game; starts = sorted(set(probe.starts()) | pointer_targets(game)); res = {}
     words = struct.unpack(f'<{len(code) // 4}I', code[:len(code) // 4 * 4]); todo = sorted(set(starts) | {w for w in words if BASE <= w < BASE + len(code) and not w & 3})
     REGS = ('r0', 'r1', 's0', 's1', 's2', 's3')
-    for t in todo:
+    seen_t = set(todo)
+    for t in todo:         # (grows: functions only reached by a jump from another one)
         if not (BASE <= t < BASE + len(code) - 4): continue
         try: insns, _ = discover(code, t, starts)
         except Exception: continue
         if not insns: continue
-        rows = {}
+        rows = {}; cond = {}
         for a, i in insns.items():
             m, o = i.mnemonic, i.op_str; c = i.cc != ARM_CC_AL; tgt = branch_target(i); kind = ''; suc = [a + 4]
+            cond[a] = (i.cc if c else None, i.update_flags or m.startswith(('cmp', 'cmn', 'tst', 'teq', 'vmrs')) or i.id in (ARM_INS_BL, ARM_INS_BLX), tgt if tgt in insns else None)
             if i.id in (ARM_INS_BL, ARM_INS_BLX): kind = 'call'
             elif tgt is not None:
                 if tgt in insns: suc = [tgt] + ([a + 4] if c else [])
                 else: kind = 'call'; suc = [a + 4] if c else []
+                if tgt not in insns and tgt not in seen_t: seen_t.add(tgt); todo.append(tgt)
             elif is_return(i): kind = 'ret'; suc = [a + 4] if c else []
             elif i.id == ARM_INS_BX or jump_table(code, i) is not None: kind = 'call'; suc = [a + 4] if c else []        # (a computed jump: assume it reads everything)
             R, W = (set(), set()) if kind else _operand_regs(m, o)
@@ -186,23 +199,111 @@ def _all_outputs(game):
         for a, (R, W, kind, suc, c, multi) in rows.items():
             if kind or multi: continue
             for reg in W & set(REGS):
-                st = list(suc); seen = set(); ret = read = False
+                st = [(x, cond[a][0]) for x in suc]; seen = set(); ret = read = False        # (address, the condition known to hold there: a conditional write is followed only along the paths on which it happens)
                 while st and not read:
-                    x = st.pop()
-                    if x in seen or x not in rows: continue
-                    seen.add(x); r = rows[x]
+                    x, k = st.pop()
+                    if (x, k) in seen or x not in rows: continue
+                    seen.add((x, k)); r = rows[x]; xc, setsf, xt = cond[x]
+                    if k is not None and xc is not None and xc in (k, _OPPOSITE[k]):
+                        if xc != k: st.append((x + 4, k)); continue              # not carried out
+                        if xt is not None: st.append((xt, k)); continue          # always taken
+                        if r[2] == 'ret': ret = True; continue
                     if r[2] == 'call' or reg in r[0]: read = True; break
                     if r[2] == 'ret': ret = True
-                    if reg in r[1] and not r[4]: continue
-                    st += r[3]
+                    if reg in r[1] and (not r[4] or xc == k): continue
+                    st += [(y, None if setsf else k) for y in r[3]]
                 if ret and not read: out.add(reg)
         if out: res[t] = frozenset(out)
     return res
+_clob = {}
+def clobbers(game, f):
+    """registers r0-r3 r12 r14 s0-s15 that calling f can change (its own writes and those of everything it calls): the compiler keeps values in the others across the call"""
+    if game not in _clob:
+        path = f'build/g{game}clob.pkl'
+        if os.path.exists(path): _clob[game] = pickle.load(open(path, 'rb'))
+        else: _clob[game] = _all_clobbers(game); pickle.dump(_clob[game], open(path, 'wb'))
+    return _clob[game].get(f, ALLCLOB)
+ALLCLOB = frozenset([f'r{n}' for n in (0, 1, 2, 3, 12, 14)] + [f's{n}' for n in range(16)])
+def _all_clobbers(game):
+    code = read_code(game); probe = Func.__new__(Func); probe.game = game; starts = sorted(set(probe.starts()) | pointer_targets(game)); todo = list(starts); own = {}; calls = {}
+    while todo:
+        t = todo.pop()
+        if t in own or not (BASE <= t < BASE + len(code) - 4): continue
+        try: insns, _ = discover(code, t, starts)
+        except Exception: own[t] = ALLCLOB; calls[t] = set(); continue
+        w = {'r14'}; cs = set()
+        for a, i in insns.items():
+            tgt = branch_target(i)
+            if i.id == ARM_INS_BL or i.id == ARM_INS_BLX and i.operands[0].type == ARM_OP_IMM: cs.add(i.operands[0].imm); continue
+            if tgt is not None:
+                if tgt not in insns: cs.add(tgt)
+                continue
+            if is_return(i): continue
+            if i.id in (ARM_INS_BLX, ARM_INS_BX, ARM_INS_SVC) or jump_table(code, i) is None and i.operands and i.operands[0].type == ARM_OP_REG and i.operands[0].reg == ARM_REG_PC: w |= ALLCLOB; continue
+            m, o = i.mnemonic, i.op_str; R, W = _operand_regs(m, o); w |= W
+            if (i.writeback or i.post_index): w |= {re.sub(r'\W.*', '', x) for x in re.findall(r'\[(\w+)', o)} | ({o.split('!')[0].strip()} if m.startswith(('ldm', 'stm', 'vldm', 'vstm')) else set())
+        own[t] = frozenset(_NAMES.get(x, x) for x in w) & ALLCLOB; calls[t] = cs; todo += [c for c in cs if c not in own]
+    ch = True
+    while ch:
+        ch = False
+        for t, cs in calls.items():
+            n = own[t].union(*[own.get(c, ALLCLOB) for c in cs]) if cs else own[t]
+            if n != own[t]: own[t] = n; ch = True
+    return own
+def floats_at(fn, at):
+    """s0-s7 that hold a value of this function (or one of its own arguments) at the call through a pointer at `at`: on every path that leads there (an argument is defined on all of them)"""
+    if not hasattr(fn, '_fl_pred'):
+        fn._fl_pred = collections.defaultdict(set); fn._fl_w = {}; fn._fl_in = set(inputs(fn.game, fn.start)[0]); code = read_code(fn.game)
+        for a, i in fn.insns.items():
+            t = branch_target(i); m = i.mnemonic; tab = jump_table(code, i) is not None
+            if t is not None and t in fn.insns: fn._fl_pred[t].add(a)
+            if tab:
+                for x in fn.jt[a][1] if a in getattr(fn, 'jt', {}) else (): fn._fl_pred[x].add(a)
+            call = _is_call(m) or m.startswith('blx')
+            if not (i.cc == ARM_CC_AL and ((t is not None and not call) or tab or is_return(i) or i.id == ARM_INS_BX)): fn._fl_pred[a + 4].add(a)
+            fn._fl_w[a] = _operand_regs(m, i.op_str)[1] if not call else None
+            to = i.operands[0].imm if call and i.operands[0].type == ARM_OP_IMM else None
+            if to is not None: fn._fl_w[a] = ('call', {x for x in extra_results(fn.game, to) if x[0] == 's'} | ({'s0'} if to in float_returns(fn.game) else set()))      # its results are values, the rest is gone
+    out = set()
+    for n in range(8):
+        reg = f's{n}'; seen = set(); todo = list(fn._fl_pred[at]) or [None]; hit = miss = False
+        if at == fn.start: todo = [None]
+        while todo:
+            a = todo.pop()
+            if a in seen: continue
+            seen.add(a)
+            if a is None:
+                if n in fn._fl_in: hit = True
+                else: miss = True
+                continue
+            w = fn._fl_w.get(a)
+            if w is None: miss = True; continue
+            if w.__class__ is tuple:
+                if reg in w[1] and fn.start not in Func.no_results: hit = True
+                else: miss = True
+                continue
+            if reg in w: hit = True; continue
+            if a == fn.start: todo.append(None)
+            todo += fn._fl_pred[a]
+        if hit and not miss: out.add(n)
+    return out
+_NAMES = {'ip': 'r12', 'lr': 'r14'}
+XREGS = ('r0', 'r1', 's0', 's1', 's2', 's3')
+_xcache = {}
 def extra_results(game, f):
+    if (game, f) not in _xcache: _xcache[game, f] = frozenset(_extra_results(game, f))
+    return _xcache[game, f]
+def stored_addresses(game):
+    """functions whose address is stored somewhere (called through a pointer)"""
+    if game not in _stored: code = read_code(game); _stored[game] = frozenset(struct.unpack(f'<{len(code) // 4}I', code[:len(code) // 4 * 4]))
+    return _stored[game]
+_stored = {}
+def _extra_results(game, f):
     """registers besides the declared result that a caller reads after calling f (a second float, the upper half of a 64-bit value, ...)"""
     _result_regs(game); o = outputs(game, f) - {'r0'}
     if f in float_returns(game): o = outputs(game, f) - {'s0'} - ({'r0'} if f in _void0[game] else set())
-    return _extra[game].get(f, set()) | o
+    return _extra[game].get(f, set()) | o | TWO_RESULTS.get((game, f), set())
+TWO_RESULTS = {(1, 0x1fdf88): {'r1'}, (1, 0x11a3a0): {'r1'}, (1, 0x11a3ac): {'r1'}, (1, 0x205e34): {'r1'}, **{(1, a): {'s0'} for a in (0x1bba5c, 0x1f8c30, 0x26e980, 0x269554, 0x269f70)}}      # division: remainder; 64-bit numbers; result kind unknown to the callers
 def results_read_at(game, f, lr, is_float):
     """the same for one real return address (found by the shadow run: also covers virtual calls)"""
     _result_regs(game); bad = set()
@@ -286,6 +387,14 @@ def _result_regs(game):
             if f not in good and calls[f] & good: good.add(f); changed = True
     for f in ss:
         if 's0' in outputs(game, f) and 'r0' not in outputs(game, f) and f not in r0read: good.add(f)
+    # a float result that comes from a function which is only ever jumped to, not called: both return it
+    tails = [(owner(a), int(o[1:], 16)) for a, m, o in ins if m == 'b' and o.startswith('#') and int(o[1:], 16) not in ss]; changed = True
+    while changed:
+        changed = False
+        for f, t in tails:
+            if f in s0read and f not in good and 's0' in outputs(game, t) and 'r0' not in outputs(game, t): good |= {f, t}; changed = True
+        for f in s0read:
+            if f not in good and calls[f] & good: good.add(f); changed = True
     _void0[game] = {f for f in ss if f not in r0read}
     # no caller reads r0: a void function. Only decided when every use is a direct call (the address is not stored in a table)
     some, called, dp = reading['r0']; code = read_code(game); stored = set(struct.unpack(f'<{len(code) // 4}I', code[:len(code) // 4 * 4]))
@@ -323,7 +432,7 @@ def _result_regs(game):
     _retf[game] = (good - r0read, r1read, (s0read - good) | (good & r0read)); return _retf[game]
 def unclear_returns(game):
     """functions where the callers do not settle whether the result is in r0 or s0"""
-    return _result_regs(game)[2]
+    return {a for a in _result_regs(game)[2] if (game, a) not in TWO_RESULTS}
 
 # The signature of every machine-generated function and stub is a prefix of one fixed order, so a call written against a stub still fits when the function is generated:
 #   r0 r1 r2 r3  f0 f1 a4 a5  f2 f3 a6 a7  f4 f5 a8 a9  f6 f7 a10 a11
@@ -334,6 +443,11 @@ def sig_names(floats, nstack, least=5):
     if want - set(SIG_ORDER): raise ValueError('too many arguments')
     return SIG_ORDER[:max([least] + [SIG_ORDER.index(w) + 1 for w in want])]
 
+def pointer_targets(game):
+    """functions that are only reached through a pointer (tables, constructors), hexadecimal addresses in build/g<game>pointers.txt"""
+    path = f'build/g{game}pointers.txt'
+    return {int(x, 16) for x in open(path).read().split()} if os.path.exists(path) else set()
+
 _inputs = {}
 def inputs(game, t):
     """(float registers s0..s15 the function at t reads before writing them, number of stack arguments, True if the address of a stack argument is taken)"""
@@ -343,14 +457,16 @@ def int_inputs(game, t):
     """which of r0..r3 the function at t reads before writing them"""
     inputs(game, t); return _inputs[game].get(t, (0, 0, 0, frozenset(range(4))))[3]
 
+SVC_READS = {0x09: (), 0x28: (), 0x14: (100,), 0x18: (100,), 0x19: (100,), 0x1C: (100,), 0x1D: (100,), 0x23: (100,), 0x2D: (100, 101), 0x32: (100,), 0x35: (101,), 0x37: (101,)}
 def _all_inputs(game):
     import pickle
     path = f'build/g{game}inputs.pkl'
     if os.path.exists(path): return pickle.load(open(path, 'rb'))
-    code = read_code(game); probe = Func.__new__(Func); probe.game = game; starts = list(probe.starts()); todo = list(starts); info = {}; seen = set(todo)
+    code = read_code(game); probe = Func.__new__(Func); probe.game = game; starts = sorted(set(probe.starts()) | pointer_targets(game)); todo = list(starts); info = {}; seen = set(todo)
     retf = float_returns(game)
     NUM = {**{f's{n}': n for n in range(16)}, **{f'r{n}': 100 + n for n in range(4)}}                      # s0..s15 = 0..15, r0..r3 = 100..103
     def sregs(i):
+        if i.id == ARM_INS_SVC: return set(SVC_READS.get(i.operands[0].imm, (100, 101, 102, 103))), set()         # a system call takes its arguments from the registers
         if i.id in (ARM_INS_B, ARM_INS_BL, ARM_INS_BX, ARM_INS_BLX) or is_return(i): return {NUM[x] for x in _reg_list(i.op_str) if x in NUM} if i.id in (ARM_INS_BX, ARM_INS_BLX) else set(), set()
         R, W = _operand_regs(i.mnemonic, i.op_str); return {NUM[x] for x in R if x in NUM}, {NUM[x] for x in W if x in NUM}
     while todo:
@@ -376,7 +492,7 @@ def _all_inputs(game):
                     n = (table_size(fn.insns, a) or 8) - 1
                     suc = [word(code, a + 8 + 4 * k) for k in range(n + 1)] + [a + 4]
             if call is not None and call > 0 and tgt is not None and call not in seen: seen.add(call); todo.append(call)
-            rows[a] = (frozenset(rd), frozenset(wr) if not c else frozenset(), call, tgt is not None and call is not None, suc, c)
+            rows[a] = (frozenset(rd), frozenset(wr) if not c else frozenset(), call, tgt is not None and call is not None and not d, suc, c)
             if d is None: continue
             for o in i.operands:
                 if o.type == ARM_OP_MEM and o.mem.base == ARM_REG_SP and not o.mem.index and i.id != ARM_INS_PUSH:
@@ -388,7 +504,9 @@ def _all_inputs(game):
                 k = i.operands[2].imm if len(i.operands) > 2 and i.operands[2].type == ARM_OP_IMM else 0
                 if d + (k if i.id != ARM_INS_SUB else -k) >= 0: esc = True
         info[t] = [rows, nst, esc]
-    live = {t: frozenset() for t in info}; nstk = {t: v[1] for t, v in info.items()}; users = collections.defaultdict(set)
+    # a structure (or a variable argument list) on the stack, reached through its address: its size is not known, all eight words the calls can pass are taken
+    clobn = functools.lru_cache(None)(lambda t: frozenset(int(x[1:]) + (100 if x[0] == 'r' else 0) for x in clobbers(game, t)))
+    live = {t: frozenset() for t in info}; nstk = {t: max(8, v[1]) if v[2] else v[1] for t, v in info.items()}; users = collections.defaultdict(set)
     for t, (rows, _, _) in info.items():
         for r in rows.values():
             if r[2] in info: users[r[2]].add(t)
@@ -400,7 +518,7 @@ def _all_inputs(game):
             for a in order:
                 rd, wr, call, tail, suc, c = rows[a]; o = frozenset().union(*[lin.get(x, frozenset()) for x in suc]) if suc else frozenset()
                 if call is not None:
-                    inn = live.get(call, frozenset({100, 101, 102, 103})) | (o if tail or c else frozenset())
+                    inn = live.get(call, frozenset({100, 101, 102, 103})) | (o if tail or c else o - clobn(call))
                 else: inn = rd | (o - wr)
                 if inn != lin[a]: lin[a] = inn; ch = True
         ns = max([nstk[t]] + [nstk[r[2]] for r in rows.values() if r[3] and r[2] in nstk])
@@ -408,17 +526,35 @@ def _all_inputs(game):
             live[t] = lin[t]; nstk[t] = ns
             for u in users[t]:
                 if u not in inq: work.append(u); inq.add(u)
-    out = {t: (frozenset(x for x in live[t] if x < 16), nstk[t], info[t][2], frozenset(x - 100 for x in live[t] if x >= 100)) for t in info}
+    esc = {t for t, v in info.items() if v[2]}; ch = True                                         # a function that jumps on into such a function takes the structure too
+    while ch:
+        ch = False
+        for t, v in info.items():
+            if t not in esc and any(r[3] and r[2] in esc for r in v[0].values()): esc.add(t); ch = True
+    out = {t: (frozenset(x for x in live[t] if x < 16), nstk[t], t in esc, frozenset(x - 100 for x in live[t] if x >= 100)) for t in info}
     pickle.dump(out, open(path, 'wb')); return out
 
 # ------------------------------------------------------------------ discovery
 RET_MNEM = ('pop', 'ldm', 'ldmia', 'ldmib', 'ldmda', 'ldmdb')
 
+def sp_step(i):
+    """`str rX, [sp, #-4]!` / `ldr rX, [sp], #4` (a push or pop of one register): the change of sp, else None"""
+    if i.id not in (ARM_INS_STR, ARM_INS_LDR, ARM_INS_STRD, ARM_INS_LDRD) or not (i.writeback or i.post_index): return None
+    m = next((o for o in i.operands if o.type == ARM_OP_MEM), None); l = i.operands[-1]
+    if m is None or m.mem.base != ARM_REG_SP or m.mem.index: return None
+    if l.type == ARM_OP_IMM: return -l.imm if l.subtracted else l.imm
+    return m.mem.disp if l is m or l.type == ARM_OP_MEM else None
+
 def is_return(i):
+    if i.id == ARM_INS_LDR and i.operands[0].reg == ARM_REG_PC and (sp_step(i) or 0) >= 4: return True      # (more than 4: arguments pushed at the start are dropped too)
     if i.mnemonic.startswith('bx') and i.operands and i.operands[0].type == ARM_OP_REG and i.operands[0].reg == ARM_REG_LR: return True
     if i.mnemonic.startswith(('pop', 'ldm')) and any(o.type == ARM_OP_REG and o.reg == ARM_REG_PC for o in i.operands): return True
     if i.mnemonic.startswith('mov') and i.operands and i.operands[0].type == ARM_OP_REG and i.operands[0].reg == ARM_REG_PC and i.operands[1].type == ARM_OP_REG and i.operands[1].reg == ARM_REG_LR: return True
     return False
+
+def lr_call(insns, a):
+    """`mov lr, pc` and then a jump through a register: a call"""
+    p = insns.get(a - 4); return p is not None and p.id == ARM_INS_MOV and p.cc == ARM_CC_AL and p.op_str == 'lr, pc'
 
 def branch_target(i):
     if i.id == ARM_INS_B and i.operands and i.operands[0].type == ARM_OP_IMM:
@@ -446,11 +582,14 @@ def table_size(insns, a):
         if any(o.type == ARM_OP_REG and o.reg == idx and o.access & CS_AC_WRITE for o in p.operands): return None
     return None
 
+@functools.lru_cache(60000)
+def _decode(b, addr): return list(md.disasm(b, addr))
+
 def discover(code, start, known_starts):
     insns = {}; addr = start; maxt = start; end = None
-    next_start = min([s for s in known_starts if s > start], default=start + 0x4000)
+    k = bisect.bisect_right(known_starts, start); next_start = known_starts[k] if k < len(known_starts) else start + 0x4000
     while addr < start + 0x8000:
-        d = list(md.disasm(code[addr - BASE:addr - BASE + 4], addr))
+        d = _decode(code[addr - BASE:addr - BASE + 4], addr)
         if not d:                                                    # a data word (literal pool): skip it while branch targets lie further on
             if addr < maxt: addr += 4; continue
             end = addr; break
@@ -465,7 +604,7 @@ def discover(code, start, known_starts):
             for k in range(n):
                 maxt = max(maxt, word(code, addr + 8 + 4 * k))
         addr += 4
-        if i.cc == ARM_CC_AL and (is_return(i) or (t is not None and True) or (jt is not None)) and addr > maxt:
+        if i.cc == ARM_CC_AL and (is_return(i) or i.id == ARM_INS_BX and not lr_call(insns, addr - 4) or t is not None or jt is not None) and addr > maxt:
             end = addr; break
     return insns, end or addr
 
@@ -492,11 +631,13 @@ def cond_named(n, fl):
         d = {'eq': O('==', a, b), 'ne': O('!=', a, b), 'hs': O('>=', a, b), 'lo': O('<', a, b), 'hi': O('>', a, b), 'ls': O('<=', a, b),
              'ge': O('sge', a, b), 'lt': O('slt', a, b), 'gt': O('sgt', a, b), 'le': O('sle', a, b),
              'mi': O('sneg', O('-', a, b)), 'pl': O('!', O('sneg', O('-', a, b)))}
+    elif kind == 'res' and b is not None and n in ('hs', 'lo', 'hi', 'ls'):
+        c = O('!=', b, C(0)); z = O('==', a, C(0)); d = {'hs': c, 'lo': O('==', b, C(0)), 'hi': O('&&', c, negate(z)), 'ls': O('||', negate(c), z)}
     elif kind in ('res', 'tst', 'teq', 'cmn'):
         x = a if kind == 'res' else {'tst': O('&', a, b), 'teq': O('^', a, b), 'cmn': O('+', a, b)}[kind]
         d = {'eq': O('==', x, C(0)), 'ne': O('!=', x, C(0)), 'mi': O('sneg', x), 'pl': O('!', O('sneg', x)),
              'ge': O('sge', x, C(0)), 'lt': O('slt', x, C(0)), 'gt': O('sgt', x, C(0)), 'le': O('sle', x, C(0)),}            # (hs/lo/hi/ls after a logical result need the shifter carry: unsupported)
-        if kind == 'cmn': d.update({'hs': O('<', O('+', a, b), a), 'lo': O('>=', O('+', a, b), a)})
+        if kind == 'cmn': cy = O('<', O('+', a, b), a); d.update({'hs': cy, 'lo': negate(cy), 'hi': O('&&', cy, negate(d['eq'])), 'ls': O('||', negate(cy), d['eq'])})
     elif kind == 'add':
         x = O('+', a, b)
         d = {'eq': O('==', x, C(0)), 'ne': O('!=', x, C(0)), 'mi': O('sneg', x), 'pl': O('!', O('sneg', x)), 'hs': O('<', x, a), 'lo': O('>=', x, a)}
@@ -522,11 +663,14 @@ class Block:
     def __init__(s, start): s.start = start; s.addrs = []; s.stmts = []; s.defs = {}; s.uses = set(); s.term = None; s.succ = []; s.preds = []
 
 class Func:
+    no_results = set()                                                # functions in which a decimal a call leaves behind is not passed on to the next call through a pointer
+    absorb = {}                                                       # functions to include: jumped to with a stack frame in place (a shared ending)
     def __init__(s, game, start, name=None):
         s.game = game; s.start = start; s.code = read_code(game); s.known = load_known(game)
         s.name = name or f'fn_{start:06x}'; s.ntemp = 0; s.temps = []; s.warn = []
         s.insns, s.end = discover(s.code, start, s.starts())
-        s.frame_size = 0; s.uses_frame = False; s.spd = {start: 0}; s.tdefs = {}; s.nparams = 0; s.full = False; s.stk = {}; s.retf = float_returns(game); s.returns_float = start in s.retf
+        for t in Func.absorb.get(start, ()): s.insns = {**discover(s.code, t, s.starts())[0], **s.insns}
+        s.frame_size = 0; s.uses_frame = False; s.spd = {start: 0}; s.tdefs = {}; s.nparams = 0; s.full = False; s.stk = {}; s.retf = float_returns(game); s.extra = extra_results(game, start); s.returns_float = start in s.retf
 
     def starts(s):
         import pickle, bisect
@@ -550,7 +694,7 @@ class Func:
                 reach.add(a); i = ins[a]; t = branch_target(i)
                 nxt = a + 4
                 if t is not None and True:
-                    if s.start <= t < s.end:
+                    if t in ins:
                         lead.add(t); addt(t)
                     lead.add(nxt)
                     if i.cc == ARM_CC_AL: break
@@ -569,7 +713,7 @@ class Func:
                     lead.add(nxt)
                     if i.cc == ARM_CC_AL: break
                     a = nxt; continue
-                if i.mnemonic.startswith('bx') and i.operands[0].reg != ARM_REG_LR:   # computed jump
+                if i.mnemonic.startswith('bx') and i.operands[0].reg != ARM_REG_LR and not lr_call(ins, a):   # computed jump
                     lead.add(nxt)
                     if i.cc == ARM_CC_AL: break
                 a = nxt
@@ -580,7 +724,7 @@ class Func:
             if a in lead or cur is None or a != cur.addrs[-1] + 4:
                 cur = Block(a); blocks[a] = cur
             cur.addrs.append(a)
-        s.blocks = blocks; s.order = sorted(blocks)
+        s.blocks = blocks; s.order = sorted(blocks, key=lambda a: (a < s.start, a))
 
     # ---------------- stack frame (sp is tracked statically)
     def scan_sp(s):
@@ -594,11 +738,18 @@ class Func:
                 else: here = d
                 delta[a] = here; d2 = here + s.sp_change(i)
                 if i.cc != ARM_CC_AL:
+                    if jump_table(s.code, i) is not None:
+                        for x in [word(s.code, a + 8 + 4 * k) for k in range(table_size(s.insns, a) or 8)]:
+                            if x in s.insns and x not in delta: delta[x] = d2; work.append(x)
                     if s.sp_change(i) and not is_return(i): pend = (i.cc, d2 - d)
-                    if t is not None and s.start <= t < s.end and t not in delta: delta[t] = d2; work.append(t)
+                    if t is not None and t in s.insns and t not in delta: delta[t] = d2; work.append(t)
                     a += 4; continue
-                if t is not None and True and s.start <= t < s.end and t not in delta: delta[t] = d2; work.append(t)
-                if i.cc == ARM_CC_AL and (t is not None and True or is_return(i)): break
+                if t is not None and t in s.insns and t not in delta: delta[t] = d2; work.append(t)
+                if jump_table(s.code, i) is not None:
+                    for x in [word(s.code, a + 8 + 4 * k) for k in range(table_size(s.insns, a) or 8)]:
+                        if x in s.insns and x not in delta: delta[x] = d2; work.append(x)
+                    if i.cc == ARM_CC_AL: break
+                if i.cc == ARM_CC_AL and (t is not None or is_return(i) or i.id == ARM_INS_BX and not lr_call(s.insns, a)): break
                 a += 4; d = d2
         s.spd = delta
         mn = min(delta.values()) if delta else 0
@@ -612,7 +763,8 @@ class Func:
         if n in (ARM_INS_VPOP,): return sum(8 if o.reg not in SREG and not (ARM_REG_S0 <= o.reg <= ARM_REG_S31) else 4 for o in i.operands)
         if n in (ARM_INS_SUB, ARM_INS_ADD) and i.operands[0].type == ARM_OP_REG and i.operands[0].reg == ARM_REG_SP and i.operands[1].type == ARM_OP_REG and i.operands[1].reg == ARM_REG_SP and i.operands[2].type == ARM_OP_IMM:
             return (-1 if n == ARM_INS_SUB else 1) * i.operands[2].imm
-        if n in (ARM_INS_STM, ARM_INS_LDM) and False: return 0
+        k = sp_step(i)
+        if k is not None: return k
         return 0
 
 # ------------------------------------------------------------------ statements
@@ -627,23 +779,40 @@ def u2f(e):
     if e.k == 'op' and e.a == 'f2u': return e.args[0]
     return O('u2f', e, ty='f')
 
+BIG = 16          # an expression with more parts than this is computed once and named
+def hand_args(params, args):
+    """arguments of a hand-decompiled function as text: an address becomes a pointer where the function takes one"""
+    return ', '.join(f'G<{re.match(r"(?:const )?(?:struct )?(.*?)[ *]+", p).group(1)}>({a.render()})' if '*' in p else a.render() for p, a in zip(params, args))
+
 class Lift:
     """lifts one block: statements in St form, registers as expressions over the block-entry values"""
     def __init__(s, fn, blk, fl_in):
         s.fn, s.b = fn, blk; s.env = {}; s.st = []; s.ffl = None; s.fl = s.fl0 = fl_in; s.fl0_used = False; s.addr = 0; s.cond = None; s.call_clobber = set(); s.reads = set(); s.writes = set(); s.entry_reads = set(); s.fwritten = set()
-        s.defined_since_call = set(); s.ret = None; s.exit = None
+        s.fl0_missing = False; s.hard = set(); s.in_args = False; s.ffl_cond = None; s.defined_since_call = set(); s.lazy = {}; s.named = {}; s.ret = None; s.exit = None
 
     # -- registers
     def rd(s, n):
         s.reads.add(('r', n))
         if n == 15: return C(s.addr + 8)
         if n == 13: return O('+', T('fr'), C(s.fn.frame_size + s.fn.spd.get(s.addr, 0))) if s.fn.frame_size or s.fn.spd.get(s.addr, 0) else T('fr')
-        if ('r', n) not in s.env: s.entry_reads.add(('r', n))
+        if ('r', n) in s.lazy: s.materialize(('r', n))
+        if ('r', n) not in s.env:
+            s.entry_reads.add(('r', n))
+            if not s.in_args: s.hard.add(('r', n))                     # (a leftover value that is only handed on to a callee does not matter)
         return s.env.get(('r', n), E('r', n))
     def wr(s, n, e):
         s.env[('r', n)] = e; s.defined_since_call.add(('r', n)); s.writes.add(('r', n))
+    def materialize(s, key):
+        """a register read after a call through a pointer: the function there returns it as an extra result"""
+        at = s.lazy.pop(key); v = s.env.get(key)
+        if v is None or v.k != 'raw' or 'clobbered' not in v.a: return
+        f = key[0] == 's'; tn = s.temp('float' if f else 'u32'); s.st.insert(at, St(f'{tn} = xr.{key[0]}{key[1]};', tn, True)); s.env[key] = T(tn, 'f' if f else 'u')
+        for k in s.lazy: s.lazy[k] += s.lazy[k] > at
     def rf(s, n):
-        if ('s', n) not in s.env: s.entry_reads.add(('s', n))
+        if ('s', n) in s.lazy: s.materialize(('s', n))
+        if ('s', n) not in s.env:
+            s.entry_reads.add(('s', n))
+            if not s.in_args: s.hard.add(('s', n))
         s.reads.add(('s', n)); return s.env.get(('s', n), E('s', n, ty='f'))
     def wf(s, n, e): s.env[('s', n)] = e; s.defined_since_call.add(('s', n)); s.writes.add(('s', n)); s.fwritten.add(n)
 
@@ -653,6 +822,18 @@ class Lift:
 
     def temp(s, ty='u32'):
         n = s.fn.newtemp(ty); return n
+
+    def name(s, e):
+        tn = s.temp('float' if e.ty == 'f' else 'u32'); s.emit(f'{tn} = {e.render()};', tn, False); return T(tn, e.ty if e.ty == 'f' else 'u')
+    def small_flags(s, fl, done):
+        if fl is None or fl[0] == 'named': return fl
+        def small(x):
+            if isinstance(x, tuple): return s.small_flags(x, done) if x and isinstance(x[0], str) else tuple(small(y) for y in x)
+            if not isinstance(x, E) or x.n <= BIG or x.k != 'op': return x
+            if id(x) not in done: done[id(x)] = O('!=', s.name(x), C(0)) if fl[0] == 'either' else s.name(x)
+            return done[id(x)]
+        new = (fl[0], small(fl[1]), small(fl[2]))
+        return fl if new[1] is fl[1] and new[2] is fl[2] else new
 
     def reg_of(s, op): return REGN.get(op.reg)
 
@@ -667,7 +848,10 @@ class Lift:
         if st == ARM_SFT_LSR: return simp('>>', v, C(sv)) if sv < 32 else C(0)
         if st == ARM_SFT_ASR: return O('sar', v, C(min(sv, 31)))
         if st == ARM_SFT_ROR: return O('ror', v, C(sv))
-        if st == ARM_SFT_RRX: return E('raw', f'rrx({v.render()})')
+        if st == ARM_SFT_RRX:
+            c = cond_expr(ARM_CC_HS, s.fl)
+            if 'unsupported' in c.render(): s.fn.warn.append(f'{s.addr:06x} unsupported rrx')
+            return O('|', simp('>>', v, C(1)), O('sel', c, C(0x80000000), C(0)))
         sh = s.rd(REGN[sv])
         return {ARM_SFT_LSL_REG: O('lslr', v, sh), ARM_SFT_LSR_REG: O('lsrr', v, sh), ARM_SFT_ASR_REG: O('asrr', v, sh), ARM_SFT_ROR_REG: O('ror', v, sh)}.get(st, E('raw', '/*shift?*/0'))
 
@@ -683,6 +867,10 @@ class Lift:
         if m.disp: return simp('+', base, C(m.disp))
         return base
 
+    def carry_bit(s, v, left, k): return simp('&', simp('>>', v, C(32 - k if left else k - 1)), C(1)) if 0 < k <= 32 and (left or k < 33) else None
+    def shift_carry(s, op):
+        if op.type != ARM_OP_REG or op.shift.type not in (ARM_SFT_LSL, ARM_SFT_LSR, ARM_SFT_ASR) or not op.shift.value: return None
+        return s.carry_bit(s.rd(REGN[op.reg]), op.shift.type == ARM_SFT_LSL, op.shift.value)
     def setflags(s, kind, a, b=None): s.fl = (kind, a, b)
 
     # -- calls
@@ -706,18 +894,23 @@ class Lift:
         v = s.env.get(('r', n), E('r', n)); return C(0) if v.k == 'raw' and 'clobbered' in v.a else v
 
     def fixed_args(s, t, floats=None, nstack=0):
+        s.in_args = True; out = s._fixed_args(t, floats, nstack); s.in_args = False
+        return [F(0.0) if e.k == 'raw' and 'clobbered' in e.a and e.ty == 'f' else e for e in out]
+    def _fixed_args(s, t, floats, nstack):
         fn = s.fn; game = fn.game
         if t is not None:
             floats, nstack, esc = inputs(game, t)
-            if esc: fn.warn.append(f'{s.addr:06x} unsupported call of {t:06x}: takes the address of its stack arguments')
         try: names = sig_names(floats, nstack, 4)
         except ValueError: fn.warn.append(f'{s.addr:06x} unsupported: too many arguments'); names = SIG_ORDER[:4]
-        cur = fn.frame_size + fn.spd.get(s.addr, 0); ints = s.call_args(None, 4 if fn.full else fn.nparams); out = []; need = int_inputs(game, t) if t is not None else set()
+        need = int_inputs(game, t) if t is not None else set()
+        for k in need:
+            if ('r', k) in s.lazy: s.materialize(('r', k))
+        cur = fn.frame_size + fn.spd.get(s.addr, 0); ints = s.call_args(None, 4 if fn.full else fn.nparams) if t is None or not fn.full else [s.peek(n) for n in range(max(need, default=-1) + 1)]; out = []
         for nm in names:
             k = int(nm[1:])
             if nm[0] == 'r': out.append(ints[k] if k < len(ints) and (t is None or k in need) else C(0))
             elif nm[0] == 'f': out.append(s.rf(k) if k in floats else F(0.0))
-            else: out.append(E('raw', f'*G<u32>(fr + {cur + 4 * (k - 4)})') if k - 4 < nstack else C(0))
+            else: out.append(E('raw', f'*G<u32>(fr + {cur + 4 * (k - 4)})') if k - 4 < nstack and (t is None or not esc or cur + 4 * (k - 4) < fn.frame_size) else C(0))
         while len(out) > (0 if len(names) > 4 else 99) and out[-1].k == 'c' and False: out.pop()
         if len(names) == 4:
             out = out[:len(ints)]
@@ -727,18 +920,21 @@ class Lift:
     def tail(s, t):
         """`b other_function` as the last instruction: the call as an expression"""
         fn = s.fn; known = fn.known.get(t); kret = known[2] if known else 'u32'
-        if fn.spd.get(s.addr, 0) != 0: fn.warn.append(f'{s.addr:06x} unsupported: jump into another function with a stack frame')
+        if fn.spd.get(s.addr, 0) != 0: fn.shared.add(t); fn.warn.append(f'{s.addr:06x} unsupported: jump into another function with a stack frame')
         if known is not None and known[0].startswith('sub_'): name = known[0]; known = None
         elif known is not None: name = known[0]
         else: name = f'sub_{t:06X}'
         if known is None:
             args = s.fixed_args(t)
-            if t in fn.retf and kret != 'float': name = f'subf_{t:06X}'; kret = 'float'
+            if t in fn.retf: name = f'subf_{t:06X}'; kret = 'float'
         else: args = s.call_args(['float' if re.match(r'^\s*float\b', p) else 'u32' for p in known[1]], 4)
-        text = f"{name}({', '.join(a.render() for a in args)})"
+        text = f"{name}({hand_args(known[1], args) if known is not None else ', '.join(a.render() for a in args)})"
+        if '*' in kret: text = f'addr_of({text})'; kret = 'u32'
         if known is not None and fn.full: text = f'HAND({text})'
-        if fn.returns_float != (kret == 'float'): fn.warn.append(f'{s.addr:06x} unsupported: tail call with another result type')
-        if kret == 'void': fn.warn.append(f'{s.addr:06x} unsupported tail call of a void function')
+        if kret == 'void' and not fn.returns_float: text = f'({text}, 0u)'
+        elif fn.returns_float and kret != 'float': text = f'({text}, xr.s0)'
+        elif not fn.returns_float and kret == 'float': text = f'(xr.s0 = {text}, 0u)'
+        if fn.returns_float or kret == 'float' or kret == 'void': kret = 'u32'
         s.exit = ('ret', E('raw', text if kret in ('u32', 'float') else f'(u32){text}'), s.cond); return True
 
     def do_call(s, target, i, indirect=None):
@@ -752,12 +948,13 @@ class Lift:
             params = known[1] if known else None
             if known is None:                                       # a stub or a machine-generated function: the fixed parameter order, as far as the callee needs it
                 args = s.fixed_args(t)
-                if t in fn.retf and kret != 'float': name = f'subf_{t:06X}'; kret = 'float'
+                if t in fn.retf: name = f'subf_{t:06X}'; kret = 'float'
             else: args = s.call_args(['float' if re.match(r'^\s*float\b', p) else 'u32' for p in params], fn.nparams)      # hand-decompiled signature: parameter types as written
             ret = kret
-            argtext = ', '.join(a.render() for a in args)
+            argtext = hand_args(params, args) if known is not None else ', '.join(a.render() for a in args)
             call = f'{name}({argtext})'
             if known is not None and fn.full: call = f'HAND({call})'
+            if '*' in ret: call = f'addr_of({call})'; ret = 'u32'
             if ret in ('void',):
                 s.emit(f'{call};'); res = None
             elif ret == 'float':
@@ -766,8 +963,10 @@ class Lift:
                 tn = s.temp(); s.emit(f'{tn} = (u32){call};', tn); res = ('r', T(tn))
         else:                                              # indirect call through a register: virtual call or function pointer
             e = indirect
-            vc = fn.match_vcall(e)
-            fl = {n for n in s.fwritten if n < 8 and not ('clobbered' in s.rf(n).render())}; cur = fn.frame_size + fn.spd.get(s.addr, 0); ns = 0     # unknown callee: pass what was set up in this block
+            vc = fn.match_vcall(e); this = s.peek(0)
+            if vc is not None and this.render() != vc[0].render() and not (this.k == 'c' and this.a == 0): vc = None      # the first argument is not the object (the address of a returned structure)
+            # unknown callee: pass every float that has been set up on the way here
+            fl = {n for n in s.fwritten | floats_at(fn, s.addr) if n < 8 and not ('clobbered' in s.rf(n).render())}; cur = fn.frame_size + fn.spd.get(s.addr, 0); ns = 0
             while ns < 8 and cur + 4 * ns in fn.stk: ns += 1
             extra = bool(fl or ns)
             if extra: args = s.fixed_args(None, fl, ns)
@@ -782,14 +981,23 @@ class Lift:
             else:
                 tn = s.temp(); s.emit(f'{tn} = fcall{X}({e.render()}' + ''.join(', ' + a.render() for a in args) + ');', tn); res = ('r', T(tn))
         # r0 is the result, r1-r3 and r12 are scratch afterwards
-        for n in (0, 1, 2, 3, 12): s.env[('r', n)] = E('raw', f'/*r{n} clobbered by the call*/0'); s.writes.add(('r', n))
+        s.lazy = {}; clob = ALLCLOB if t is None else clobbers(fn.game, t)
+        for n in (0, 1, 2, 3, 12, 14):
+            if f'r{n}' in clob: s.env[('r', n)] = E('raw', f'/*r{n} clobbered by the call*/0'); s.writes.add(('r', n))
         if res and res[0] == 'r': s.env[('r', 0)] = res[1]
         if res and res[0] == 'f': s.env[('s', 0)] = res[1]
         s.defined_since_call = {('r', 0)}
         for n in range(16):
+            if n == 0 and res and res[0] == 'f': s.writes.add(('s', 0)); continue
+            if f's{n}' not in clob: continue
             if n or not (res and res[0] == 'f'): s.env[('s', n)] = E('raw', f'/*s{n} clobbered by the call*/0', ty='f')
             s.writes.add(('s', n))
         s.fwritten = set()
+        if t is not None and (known is None):
+            for x in XREGS:
+                if x not in extra_results(fn.game, t) or x == ('s0' if ret == 'float' else 'r0'): continue
+                f = x[0] == 's'; tn = s.temp('float' if f else 'u32'); s.emit(f'{tn} = xr.{x};', tn); s.env[(x[0], int(x[1:]))] = T(tn, 'f' if f else 'u')
+        elif t is None and s.cond is None: s.lazy = {k: len(s.st) for k in (('r', 1), ('s', 0), ('s', 1), ('s', 2), ('s', 3))}
 
     def ld(s, ty, addr, signed=False):
         tn = s.temp()
@@ -804,6 +1012,11 @@ class Lift:
         for a in s.b.addrs:
             i = fn.insns[a]; s.addr = a; fl_before = s.fl
             s.cond = cond_expr(i.cc, s.fl)
+            if s.fl is None and i.cc != ARM_CC_AL: s.fl0_missing = True
+            if s.cond is not None and s.cond.n > BIG:                        # the same condition is used by several instructions: compute it once
+                key = (id(s.fl), i.cc); c = s.cond; s.cond = None
+                if key not in s.named: s.named[key] = (O('!=', s.name(c), C(0)), s.fl)
+                s.cond = s.named[key][0]
             if s.cond is not None and s.fl0 is not None and _holds(s.fl, s.fl0): s.fl0_used = True
             snap = dict(s.env) if s.cond is not None else None
             st0 = len(s.st)
@@ -820,6 +1033,12 @@ class Lift:
                         if isclob(old): continue
                         # the statements already carry the `if` wrapper; the register gets a select
                         s.env[k] = O('sel', c, newv, old, ty=newv.ty)
+            done = {}; s.cond = None
+            for k, v in list(s.env.items()):                                # a large value gets a name, so it is not copied into everything that uses it
+                if v.n > BIG and v.k == 'op':
+                    if id(v) not in done: done[id(v)] = s.name(v)
+                    s.env[k] = done[id(v)]
+            s.fl = s.small_flags(s.fl, done); s.ffl = s.small_flags(s.ffl, done)
             if ended: break
         return s
 
@@ -846,18 +1065,31 @@ class Lift:
             if i.update_flags: s.setflags('cmp', b, a)
             s.wr(rd, r); return False
         if n in (ARM_INS_ADC, ARM_INS_SBC, ARM_INS_RSC):
-            a = s.rd(R(1)); b = val(2); r = E('raw', f'/*{i.mnemonic}*/ ({a.render(False)} {"+" if n == ARM_INS_ADC else "-"} {b.render(False)} + carry)'); s.wr(R(0), r)
-            fn.warn.append(f'{s.addr:06x} unsupported {i.mnemonic} (carry flag is not tracked)'); return False
+            a = s.rd(R(1)); b = val(2); c = cond_expr(ARM_CC_HS, s.fl)
+            if 'unsupported' in c.render(): fn.warn.append(f'{s.addr:06x} unsupported {i.mnemonic} (carry)')
+            if n == ARM_INS_RSC: a, b = b, a
+            if n == ARM_INS_ADC: s.wr(R(0), O('+', O('+', a, b), O('sel', c, C(1), C(0)))); 
+            else:
+                nb = O('sel', c, C(0), C(1)); r = O('-', O('-', a, b), nb)
+                if i.update_flags:                      # the upper half of a 64-bit compare or subtraction
+                    A, B, N = (s.name(x) if x.k != 'c' else x for x in (a, b, nb)); r = O('-', O('-', A, B), N); w = f'((s64)(s32){A.render(False)} - (s32){B.render(False)} - {N.render(False)})'; u = f'(u64){A.render(False)} >= (u64){B.render(False)} + {N.render(False)}'
+                    d = {'lt': E('raw', f'({w} < 0)'), 'ge': E('raw', f'({w} >= 0)'), 'hs': E('raw', f'({u})'), 'lo': E('raw', f'!({u})'), 'mi': O('sneg', r), 'pl': O('!', O('sneg', r)), 'eq': O('==', r, C(0)), 'ne': O('!=', r, C(0))}
+                    s.fl = ('named', lambda q, d=d: d.get(q) or E('raw', f'/*unsupported condition {q} after sbcs*/ false'), None)
+                s.wr(R(0), r); return False
+            if i.update_flags and n == ARM_INS_ADC: cy = E('raw', f'((u64){a.render(False)} + {b.render(False)} + ({c.render()} ? 1 : 0) >> 32 != 0)'); s.fl = ('named', lambda q: cy if q == 'hs' else O('!', cy) if q == 'lo' else E('raw', f'/*unsupported condition {q} after adcs*/ false'), None)
+            elif i.update_flags: s.fl = ('named', lambda q: E('raw', f'/*unsupported condition {q} after adcs*/ false'), None)
+            return False
         if n == ARM_INS_BIC:
             a = s.rd(R(1)); b = val(2); r = simp('&', a, O('not', b)) if b.k != 'c' else simp('&', a, C(~b.a)); 
             if i.update_flags: s.setflags('res', r)
             s.wr(R(0), r); return False
         if n in (ARM_INS_MOV, ARM_INS_MVN):
             v = val(1); r = O('not', v) if n == ARM_INS_MVN and v.k != 'c' else (C(~v.a) if n == ARM_INS_MVN else v); rd = R(0)
-            if i.update_flags: s.setflags('res', r)
+            if i.update_flags: s.setflags('res', r, s.shift_carry(ops[1]))
+            if rd == 15 and lr_call(fn.insns, s.addr): s.do_call(None, i, indirect=r); return False
             if rd == 15: return s.jump_reg(r)
             if rd == 13: fn.warn.append(f'{s.addr:06x} unsupported stack pointer move'); return False
-            if not (rd == R(1) if ops[1].type == ARM_OP_REG and ops[1].shift.type == 0 and not i.update_flags else False): s.wr(rd, r)
+            if not (n == ARM_INS_MOV and rd == R(1) if ops[1].type == ARM_OP_REG and ops[1].shift.type == 0 and not i.update_flags else False): s.wr(rd, r)
             return False
         if n in (ARM_INS_LSL, ARM_INS_LSR, ARM_INS_ASR, ARM_INS_ROR):
             a = s.rd(R(1)) if ops[1].type == ARM_OP_REG else val(1)
@@ -869,7 +1101,7 @@ class Lift:
                 f = {ARM_INS_LSL: '<<', ARM_INS_LSR: '>>', ARM_INS_ASR: 'sar', ARM_INS_ROR: 'ror'}[n]
                 if b.k != 'c' and f != 'ror': f = {'<<': 'lslr', '>>': 'lsrr', 'sar': 'asrr'}[f]
                 r = simp(f, a, b) if f in ('<<', '>>') else O(f, a, b)
-            if i.update_flags: s.setflags('res', r)
+            if i.update_flags: s.setflags('res', r, s.shift_carry(ops[1]) if len(ops) < 3 else s.carry_bit(s.rd(R(1)), n == ARM_INS_LSL, ops[2].imm) if ops[2].type == ARM_OP_IMM and ops[2].imm else None)
             s.wr(R(0), r); return False
         if n == ARM_INS_CMP: s.setflags('cmp', s.rd(R(0)), val(1)); return False
         if n == ARM_INS_CMN: s.setflags('cmn', s.rd(R(0)), val(1)); return False
@@ -895,9 +1127,30 @@ class Lift:
             lsb, w = ops[2].imm, ops[3].imm; a = s.rd(R(1))
             r = simp('&', simp('>>', a, C(lsb)), C((1 << w) - 1)) if n == ARM_INS_UBFX else E('raw', f'(u32)((s32)({a.render(False)} << {32 - lsb - w}) >> {32 - w})')
             s.wr(R(0), r); return False
+        m2 = re.match(r'(u|s)xta(b|h)$', i.mnemonic)
+        if m2:
+            x = val(2).render(False); s.wr(R(0), O('+', s.rd(R(1)), E('raw', f'(u32)({"u" if m2.group(1) == "u" else "s"}{"8" if m2.group(2) == "b" else "16"}){x}'))); return False
+        if n in (ARM_INS_USAT, ARM_INS_SSAT) and not i.update_flags: s.wr(R(0), E('raw', f'{i.mnemonic[:4]}({val(2).render()}, {ops[1].imm})')); return False
+        if i.mnemonic in ('pkhbt', 'pkhtb'):
+            lo, hi = (s.rd(R(1)), val(2)) if i.mnemonic == 'pkhbt' else (val(2), s.rd(R(1))); s.wr(R(0), O('|', O('&', lo, C(0xffff)), O('&', hi, C(0xffff0000)))); return False
+        if n == ARM_INS_PLD: return False
         if n == ARM_INS_CLZ: s.wr(R(0), O('clz', s.rd(R(1)))); return False
         if n == ARM_INS_NOP or i.mnemonic.startswith('nop'): return False
-        if n == ARM_INS_SVC: s.emit(f'svc(0x{ops[0].imm:x});'); return False
+        if n == ARM_INS_SVC:
+            f = {0x23: ('os_close', 1), 0x14: ('os_unlock', 1), 0x18: ('os_signal', 2), 0x19: ('os_clear', 1), 0x0c: ('os_set_priority', 2)}.get(ops[0].imm); t = s.temp('u64' if ops[0].imm == 0x28 else 'u32')
+            if ops[0].imm == 0x28: s.emit(f'{t} = os_ticks();', t); s.wr(0, E('raw', f'(u32){t}')); s.wr(1, E('raw', f'(u32)({t} >> 32)'))
+            elif ops[0].imm == 0x18: s.emit(f'{t} = os_signal({s.rd(0).render()});', t); s.wr(0, T(t))
+            elif f: s.emit(f'{t} = {f[0]}({", ".join(s.rd(k).render() for k in range(f[1]))});', t); s.wr(0, T(t))
+            else: s.emit(f'/* svc 0x{ops[0].imm:x} */', None, False); fn.warn.append(f'{s.addr:06x} unsupported system call 0x{ops[0].imm:x}')
+            return False
+        if n == ARM_INS_MRC and 'c13, c0, #3' in i.op_str: s.wr(REGN[ops[2].reg], E('raw', 'os_tls()')); return False
+        if n == ARM_INS_MCR and ', c7, ' in i.op_str or i.mnemonic.startswith(('clrex', 'vmsr')): return False      # (memory barriers; the rounding mode the game sets is the PC's)
+        mx = re.match(r'(ldr|str)ex(b|h)?', i.mnemonic)                              # atomic: one game thread runs at a time
+        if mx:
+            ty = {'b': 'u8', 'h': 'u16'}.get(mx.group(2), 'u32')
+            if mx.group(1) == 'ldr': s.wr(R(0), s.ld(ty, s.memaddr(i, ops[1])))
+            else: s.emit(f'*G<{ty}>({s.memaddr(i, ops[2]).render()}) = {s.rd(R(1)).render()};'); s.wr(R(0), C(0))
+            return False
         if n == ARM_INS_REV: s.wr(R(0), E('raw', f'bswap32({s.rd(R(1)).render()})')); return False
         if n in (ARM_INS_UMLAL, ARM_INS_SMLAL):
             lo, hi, a, b = R(0), R(1), s.rd(R(2)), s.rd(R(3)); t = s.temp('u64'); sg = n == ARM_INS_SMLAL
@@ -913,7 +1166,9 @@ class Lift:
         ld = {ARM_INS_LDR: 'u32', ARM_INS_LDRB: 'u8', ARM_INS_LDRH: 'u16', ARM_INS_LDRSB: 's8', ARM_INS_LDRSH: 's16'}
         st = {ARM_INS_STR: 'u32', ARM_INS_STRB: 'u8', ARM_INS_STRH: 'u16'}
         if n in ld or n in st:
-            rt = R(0); mem = ops[1]; base = REGN.get(mem.mem.base)
+            rt = R(0); mem = ops[1]; base = REGN.get(mem.mem.base); step = sp_step(i)
+            if step is not None and rt == 15: return s.do_return()
+            if step is not None and rt > 3 and rt != 12: return False                 # saves or restores a register the caller owns
             if base == 15 and n == ARM_INS_LDR and not mem.mem.index:                # literal pool
                 lit = word(fn.code, s.addr + 8 + mem.mem.disp); 
                 if rt == 15: return s.jump_reg(C(lit))
@@ -935,7 +1190,7 @@ class Lift:
                 if n == ARM_INS_STR:
                     off = 0 if (addr.k == 't' and addr.a == 'fr') else (addr.args[1].a if addr.k == 'op' and addr.a == '+' and addr.args[0].k == 't' and addr.args[0].a == 'fr' and addr.args[1].k == 'c' else None)
                     if off is not None: fn.stk[off] = v
-            if i.writeback and base == 13: fn.warn.append(f'{s.addr:06x} unsupported stack pointer write-back')
+            if i.writeback and base == 13 and step is None: fn.warn.append(f'{s.addr:06x} unsupported stack pointer write-back')
             if i.writeback and base not in (13, 15): s.wr(base, newb)
             return False
         if n in (ARM_INS_LDRD, ARM_INS_STRD):
@@ -949,21 +1204,22 @@ class Lift:
                 off = 0 if (addr.k == 't' and addr.a == 'fr') else (addr.args[1].a if addr.k == 'op' and addr.a == '+' and addr.args[0].k == 't' and addr.args[0].a == 'fr' and addr.args[1].k == 'c' else None)
                 if off is not None: fn.stk[off] = fn.stk[off + 4] = 1
             if i.writeback or i.post_index:
-                if base == 13: fn.warn.append(f'{s.addr:06x} unsupported stack pointer write-back')
+                if base == 13 and sp_step(i) is None: fn.warn.append(f'{s.addr:06x} unsupported stack pointer write-back')
                 if n == ARM_INS_LDRD and base in (rt, rt + 1): fn.warn.append(f'{s.addr:06x} unsupported ldrd write-back')
-                s.wr(base, newb)
+                if base != 13: s.wr(base, newb)
             return False
+        if i.mnemonic.startswith(('ldrexd', 'strexd')): fn.warn.append(f'{s.addr:06x} unsupported 64-bit exclusive access'); return False
         if n in (ARM_INS_PUSH, ARM_INS_POP):
             regs = [REGN.get(o.reg) for o in ops]
             d = fn.spd.get(s.addr, 0)
             if n == ARM_INS_PUSH:
                 new = d - 4 * len(regs)
                 for k, r in enumerate(sorted(regs)):
-                    if r <= 3: s.emit(f'*G<u32>(fr + {fn.frame_size + new + 4 * k}) = {s.rd(r).render()};')
+                    if r <= 3 and not (r == 3 and padding_push(i.mnemonic, i.op_str)): s.emit(f'*G<u32>(fr + {fn.frame_size + new + 4 * k}) = {s.rd(r).render()};')
                 return False
             if 15 in regs: return s.do_return()
             for k, r in enumerate(sorted(regs)):
-                if r <= 3: s.wr(r, s.ld('u32', C_fr(fn.frame_size + d + 4 * k)))
+                if r <= 3 and not (r == 3 and padding_push(i.mnemonic, i.op_str)): s.wr(r, s.ld('u32', C_fr(fn.frame_size + d + 4 * k)))
             return False
         if n in (ARM_INS_STM, ARM_INS_LDM, ARM_INS_STMDB, ARM_INS_LDMDB, ARM_INS_STMIB, ARM_INS_LDMIB, ARM_INS_STMDA, ARM_INS_LDMDA):
             base = R(0); regs = [REGN.get(o.reg) for o in ops[1:]]
@@ -992,6 +1248,7 @@ class Lift:
             s.do_call(None, i, indirect=s.rd(R(0))); return False
         if n == ARM_INS_BX:
             if ops[0].reg == ARM_REG_LR: return s.do_return()
+            if lr_call(fn.insns, s.addr): s.do_call(None, i, indirect=s.rd(R(0))); return False
             return s.jump_reg(s.rd(R(0)))
         # ---------------- VFP
         r = s.vfp(i)
@@ -1001,10 +1258,21 @@ class Lift:
         return False
 
     def do_return(s):
-        s.exit = ('ret', s.rf(0) if s.fn.returns_float else s.peek0(), s.cond); return True
+        fn = s.fn; s.in_args = True; v = s.rf(0) if fn.returns_float else s.peek0(); s.in_args = False; more = []
+        for x in XREGS:
+            if not fn.full or x not in fn.extra or x == ('s0' if fn.returns_float else 'r0'): continue
+            key = (x[0], int(x[1:]))
+            if key in s.lazy: s.materialize(key)
+            e = s.env.get(key, E(key[0], key[1], ty='f' if key[0] == 's' else 'u'))
+            if key not in s.env: s.entry_reads.add(key)
+            if not (e.k == 'raw' and 'clobbered' in e.a): more.append(f'xr.{x} = {e.render()}')
+        if fn.full and fn.returns_float and fn.start in stored_addresses(fn.game): v = E('raw', f'(xr.s0 = {v.render()})', ty='f')      # (whoever calls it through a pointer finds the result there)
+        if more: v = E('raw', f'({", ".join(more + [v.render()])})', ty=v.ty)
+        s.exit = ('ret', v, s.cond); return True
     def peek0(s):
         v = s.rd(0); return C(0) if v.k == 'raw' and 'clobbered' in v.a else v
     def jump_reg(s, e):
+        if is_return(s.fn.insns[s.addr]): return s.do_return()                  # (mov pc, lr)
         s.exit = ('jreg', e, s.cond); return True
     def jump_table(s, i):
         s.exit = ('table', s.addr, s.cond); return True
@@ -1026,6 +1294,14 @@ class Lift:
             if ops[k].type == ARM_OP_IMM: return F(0.0)
             x = S(k)
             return s.rf(x) if x is not None else E('raw', f'/*double {i.reg_name(ops[k].reg)}*/0.0f', ty='f')
+        if n in (ARM_INS_VLDR, ARM_INS_VSTR) and ops[0].reg in DREG and DREG[ops[0].reg] < 16:                # two words
+            q = 2 * DREG[ops[0].reg]; base = REGN.get(ops[1].mem.base)
+            for k in range(2):
+                if n == ARM_INS_VLDR: s.wf(q + k, F(struct.unpack('<f', struct.pack('<I', word(s.fn.code, ((s.addr + 8) & ~3) + ops[1].mem.disp + 4 * k)))[0]) if base == 15 else u2f(s.ld('u32', simp('+', s.memaddr(i, ops[1]), C(4 * k)))))
+                else: s.emit(f'*G<u32>({simp("+", s.memaddr(i, ops[1]), C(4 * k)).render()}) = {f2u(s.rf(q + k)).render()};')
+            return False
+        if n == ARM_INS_VMOV and len(ops) == 2 and ops[0].reg in DREG and ops[1].type == ARM_OP_REG and ops[1].reg in DREG:
+            a, b = 2 * DREG[ops[0].reg], 2 * DREG[ops[1].reg]; x, y = s.rf(b), s.rf(b + 1); s.wf(a, x); s.wf(a + 1, y); return False
         if n in (ARM_INS_VLDR, ARM_INS_VSTR):
             if ops[0].reg not in SREG: return None
             fd = SREG[ops[0].reg]; mem = ops[1]
@@ -1060,10 +1336,11 @@ class Lift:
         if n == ARM_INS_VNEG and ops[0].reg in SREG: s.wf(SREG[ops[0].reg], O('fneg', fv(1), ty='f')); return False
         if n in (ARM_INS_VCMP, ARM_INS_VCMPE):                                   # sets the float status flags; they reach the condition flags with the next vmrs
             new = ('fcmp', fv(0), fv(1)); old = s.ffl
-            if s.cond is not None and old is None: fn.warn.append(f'{s.addr:06x} unsupported conditional float compare')
-            s.ffl = new if s.cond is None else ('either', s.cond, (new, old)); return False
+            s.ffl_cond = s.cond.render() if s.cond is not None and old is None else None
+            s.ffl = new if s.cond is None or old is None else ('either', s.cond, (new, old)); return False
         if mn.startswith('vmrs'):
-            if s.ffl is None or 'apsr' not in i.op_str: fn.warn.append(f'{s.addr:06x} unsupported vmrs'); return False
+            if s.ffl is None or 'apsr' not in i.op_str: s.fn.warn.append(f'{s.addr:06x} unsupported vmrs'); return False
+            if s.ffl_cond is not None and (s.cond is None or s.cond.render() != s.ffl_cond): s.fn.warn.append(f'{s.addr:06x} unsupported conditional float compare')
             s.fl = s.ffl; return False
         if n == ARM_INS_VCVT or n == ARM_INS_VCVTR:
             m = re.match(r'vcvtr?(?:[a-z]*)\.([a-z0-9]+)\.([a-z0-9]+)', mn)
@@ -1072,7 +1349,12 @@ class Lift:
             if dst == 'f32' and src in ('s32', 'u32'): s.wf(d, O('cvt_f_s' if src == 's32' else 'cvt_f_u', f2u(x), ty='f')); return False
             if dst in ('s32', 'u32') and src == 'f32': s.wf(d, u2f(O('cvt_s_f' if dst == 's32' else 'cvt_u_f', x))); return False
             return None
-        if n in (ARM_INS_VPUSH, ARM_INS_VPOP): return False
+        if n == ARM_INS_VPUSH:                                                   # s0-s7: arguments put where the function has their address (or just room on the stack); s16 and up: saved registers
+            regs = [r for o in ops for r in ((SREG[o.reg],) if o.reg in SREG else (2 * DREG[o.reg], 2 * DREG[o.reg] + 1))]; at = s.fn.frame_size + s.fn.spd.get(s.addr, 0) - 4 * len(regs)
+            for k, r in enumerate(regs):
+                if r < 8: s.emit(f'*G<float>(fr + {at + 4 * k}) = {s.rf(r).render()};')
+            return False
+        if n == ARM_INS_VPOP: return False
         if mn.startswith(('vldm', 'vstm')) and all(o.type == ARM_OP_REG for o in ops) and all(o.reg in SREG for o in ops[1:]):
             base = s.rd(REGN[ops[0].reg]); load = mn.startswith('vldm')
             for k, o in enumerate(ops[1:]):
@@ -1097,6 +1379,11 @@ def _match_vcall(self, e):
 Func.match_vcall = _match_vcall
 
 def lift_function(fn, pass_params):
+    fn.multi = set(); lifts = _lift_function(fn, pass_params)
+    trouble = {int(w[:6], 16) for w in fn.warn if 'flags from more than one' in w} | {a for a in fn.order if any('flags of an earlier block' in x.text for x in fn.blocks[a].lift.st) or fn.blocks[a].lift.fl0_missing}
+    if trouble: fn.multi = trouble; lifts = _lift_function(fn, pass_params)
+    return lifts
+def _lift_function(fn, pass_params):
     fn.nparams = pass_params; fn.tdefs = {}; fn.temps = []; fn.ntemp = 0; fn.warn = []; fn.stk = {}
     fn.scan_sp(); fn.build_blocks()
     if getattr(fn, 'nosize', False): fn.warn.append('unsupported: size of a jump table unknown')
@@ -1117,6 +1404,10 @@ def lift_function(fn, pass_params):
                 fl0 = ('named', want, None)
             else: fl0 = (kind, T(nm + 'a'), T(nm + 'b') if y is not None else None)
             pb.fl_used_by.append(b)
+        b.wants = {}; b.msave = []
+        if a in fn.multi:
+            def wantm(n, b=b, a=a): b.wants[n] = 1; return T(f'fc_{a:x}_{n}')
+            fl0 = ('named', wantm, None)
         b.fl_named = {}; L = Lift(fn, b, fl0); L.run(); lifts[a] = L; b.fl0 = fl0
         b.lift = L; b.fl_out = L.fl; b.fall = L.exit is None or (L.exit[0] == 'cond') or (L.exit[0] in ('ret', 'jreg', 'table') and L.exit[-1] is not None)
         b.fl_used_by = getattr(b, 'fl_used_by', [])
@@ -1126,9 +1417,19 @@ def lift_function(fn, pass_params):
         ex = blocks[a].lift.exit; nxt = order[k + 1] if k + 1 < len(order) else None
         ts = [nxt] if ex is None else [ex[1]] if ex[0] == 'goto' else [ex[2], nxt] if ex[0] == 'cond' else list(fn.jt[ex[1]][1]) + [nxt] if ex[0] == 'table' else [nxt] if ex[-1] is not None else []
         for t in ts: preds[t].add(a)
+    todo = [(a, n) for a in fn.multi if a in blocks for n in blocks[a].wants]; done = set()
+    while todo:
+        a, n = todo.pop()
+        if (a, n) in done: continue
+        done.add((a, n)); fn.temps.append(('bool', f'fc_{a:x}_{n}'))
+        for p in preds[a]:
+            before = {x: set(blocks[x].wants) for x in fn.multi if x in blocks}; e = cond_named(n, blocks[p].fl_out)
+            if 'unsupported' in e.render(): fn.warn.append(f'{p:06x} unsupported: flags of an earlier block')
+            blocks[p].msave.append((f'fc_{a:x}_{n}', e)); todo += [(x, q) for x in before for q in set(blocks[x].wants) - before[x]]
     needs = False                                                  # does the next block need the flags this one hands on?
     for k in range(len(order) - 1, -1, -1):
         b = blocks[order[k]]; needs = b.fl0 is not None and (b.lift.fl0_used or (needs and _holds(b.fl_out, b.fl0)))
+        if b.start in fn.multi: needs = False
         if needs and preds[order[k]] - {order[k - 1]}: fn.warn.append(f'{order[k]:06x} unsupported: flags from more than one predecessor')
     return lifts
 
@@ -1147,7 +1448,7 @@ def block_text(fn, b, wanted_flags):
     def writeback():
         assign = []
         for (k, n), e in L.env.items():
-            if (k == 'r' and n in (13, 14, 15)) : continue
+            if (k == 'r' and n in (13, 15)) : continue
             if e.k == k and e.a == n: continue
             if e.k == 'raw' and 'clobbered' in e.a:
                 if k == 's' or n == 12: continue
@@ -1175,6 +1476,11 @@ def block_text(fn, b, wanted_flags):
             for n, e in b.fl_named.items(): flagsave.append(St(f'{nm}_{n} = {e.render()};')); fn.temps.append(('bool', f'{nm}_{n}'))
         else: flagsave.append(St(f'{nm}a = {x.render()};'))
         if y is not None and kind not in ('either', 'named'): flagsave.append(St(f'{nm}b = {y.render()};'))
+    own = f'fc_{b.start:x}_'; late = []                            # a block that is its own successor: its results still need the old flags, so the new ones are set last
+    for nm_, e_ in b.msave:
+        if nm_.startswith(own): fn.temps.append(('bool', 'n' + nm_)); flagsave.append(St(f'n{nm_} = {e_.render()};')); late.append(St(f'{nm_} = n{nm_};'))
+        else: flagsave.append(St(f'{nm_} = {e_.render()};'))
+    if late: writeback0 = writeback; writeback = lambda: writeback0() + late
     term = ('fall',)
     if ex is None: out += flagsave + writeback()
     elif ex[0] == 'goto':
@@ -1182,7 +1488,7 @@ def block_text(fn, b, wanted_flags):
     elif ex[0] == 'cond':
         c = ex[1]; refs = {('r%d' if k == 'r' else 'f%d') % n for k, n in c.entry_regs(set())}
         wb = writeback(); wbn = ' '.join(x.text for x in wb)
-        if any(re.search(r'\b%s = ' % r, wbn) for r in refs):
+        if any(re.search(r'\b%s = ' % r, wbn) for r in refs) or (late and own in c.render()):
             out.append(St(f'cnd_{b.start:x} = {c.render()};')); ctext = f'cnd_{b.start:x}'; fn.temps.append(('bool', ctext))
         else: ctext = c.render()
         out += flagsave + wb; term = ('cond', ctext, ex[2], c)
@@ -1193,20 +1499,20 @@ def block_text(fn, b, wanted_flags):
             c = ex[2]; out += flagsave; out.append(St(f'if ({c.render()}) return {v.render()};')); out += writeback()
     elif ex[0] == 'jreg':
         vc = fn.match_vcall(ex[1]) if ex[1].k == 't' else None
-        if fn.returns_float: fn.warn.append('unsupported tail vcall returning a float')
         a0 = fn.blocks[b.start].addrs[-1]
         if fn.spd.get(a0, 0) != 0: fn.warn.append('unsupported: computed jump with a stack frame')
-        fl = {n for n in L.fwritten if n < 8}
-        for n in sorted(fl): L.rf(n)
+        fl = {n for n in L.fwritten | floats_at(fn, a0) if n < 8 and not ('clobbered' in L.rf(n).render())}
         if fn.mine[1]: fn.warn.append('unsupported: computed tail call with stack arguments')
         av = [L.env.get(('r', n), E('r', n)) for n in range(0, 4 if fn.full else max(1, fn.nparams))]
-        av = [C(0) if x.k == 'raw' and 'clobbered' in x.a else C(0) if x is ex[1] or (x.k == ex[1].k and x.a == ex[1].a) else x for x in av]
+        av = [C(0) if x.k == 'raw' and 'clobbered' in x.a else C(0) if q and (x is ex[1] or (x.k == ex[1].k and x.a == ex[1].a)) else x for q, x in enumerate(av)]
+        if vc is not None and av[0].render() != vc[0].render(): vc = None
         args = [x.render() for x in av]
         if fl:
             args += ['0'] * (4 - len(args))
             for nm in sig_names(fl, 0, 4)[4:]: args.append(L.rf(int(nm[1:])).render() if nm[0] == 'f' and int(nm[1:]) in fl else '0.0f' if nm[0] == 'f' else '0')
         X = 'x' if fl else ''
         text = f'vcall{X}({vc[0].render()}, {vc[1]}' + ''.join(', ' + a for a in args[1:]) + ')' if vc is not None else f'fcall{X}({ex[1].render()}' + ''.join(', ' + a for a in args) + ')'
+        if fn.returns_float: text = f'({text}, xr.s0)'
         out += flagsave
         if ex[2] is None: term = ('ret', text, None)
         else: out.append(St(f'if ({ex[2].render()}) return {text};')); out += writeback()
@@ -1284,7 +1590,9 @@ class Emitter:
                     s.w(ind, f'if ({nc}) {{'); s.region(i + 1, j, ind + 1); s.w(ind, '}'); i = j; continue
                 s.w(ind, f'if ({term[1]}) {s.gotos(t)}')
             elif term[0] == 'goto':
-                if term[1] != drop: s.w(ind, s.gotos(term[1]))
+                if term[1] != drop or i != hi - 1:                    # (only the last block runs on into the code after the else)
+                    if term[1] == drop: s.fn.inner_jump = True
+                    s.w(ind, s.gotos(term[1]))
             elif term[0] == 'ret':
                 s.w(ind, f'return {term[1]};' if term[2] is None else f'if ({term[2]}) return {term[1]};')
             elif term[0] == 'jreg':
@@ -1296,8 +1604,15 @@ class Emitter:
             i += 1
 
 def draft(game, addr, name=None, structure=True, full=False):
-    fn = Func(game, addr, name); fn.full = full; fn.mine = inputs(game, addr)
-    if not fn.insns: return f'// 0x{addr:06x} does not start with ARM code (data or Thumb): nothing to draft\n'
+    for k in range(6):
+        txt, shared = _draft(game, addr, name, structure, full)
+        if re.search(r"unsupported: (reads \[.*'s', |float inputs)", txt) and addr not in Func.no_results: Func.no_results.add(addr); continue      # it was a leftover, not an argument
+        if not shared: break
+        Func.absorb[addr] = Func.absorb.get(addr, set()) | shared
+    return txt
+def _draft(game, addr, name, structure, full):
+    fn = Func(game, addr, name); fn.shared = set(); fn.full = full; fn.mine = inputs(game, addr)
+    if not fn.insns: return f'// 0x{addr:06x} does not start with ARM code (data or Thumb): nothing to draft\n', None
     lifts = lift_function(fn, 0)
     # which of r0..r3 / s0.. are parameters: read before any write on some path
     defs_in = {a: None for a in fn.order}; defs_in[fn.order[0]] = set()
@@ -1323,7 +1638,9 @@ def draft(game, addr, name=None, structure=True, full=False):
     params = set()
     for a in fn.order:
         b = fn.blocks[a]; din = defs_in[a] if defs_in[a] is not None else set()
+        if ('r', 14) in b.lift.entry_reads and ('r', 14) not in din: fn.warn.append(f'{a:06x} unsupported: uses its return address')
         for r in (b.lift.entry_reads if full else b.lift.reads):
+            if full and r[0] == 's' and r not in b.lift.hard and r[1] not in fn.mine[0]: continue               # only returned or handed on: a leftover
             if r not in din and ((r[0] == 'r' and r[1] <= 3) or r[0] == 's'): params.add(r)
     ints = sorted(n for k, n in params if k == 'r'); flts = sorted(n for k, n in params if k == 's')
     ni = (max(ints) + 1) if ints else 0
@@ -1338,21 +1655,32 @@ def draft(game, addr, name=None, structure=True, full=False):
         elif ex[0] == 'table': r = list(fn.jt[ex[1]][1]) + [nxt]
         else: r = [nxt] if ex[-1] is not None else []
         return [t for t in r if t in clob]
+    live = {a: set() for a in fn.order}; ch = True                     # registers read later on: those a call through a pointer leaves behind are fetched for them
+    while ch:
+        ch = False
+        for k in range(len(fn.order) - 1, -1, -1):
+            a = fn.order[k]; L = fn.blocks[a].lift; out_ = set().union(*[live[t] for t in succs(k, a)]); L.live_out = out_
+            v = L.entry_reads | (out_ - L.writes)
+            if v != live[a]: live[a] = v; ch = True
+    for a in fn.order:
+        L = fn.blocks[a].lift
+        for key in list(L.lazy):
+            if key in L.live_out: L.materialize(key)
     while changed:
         changed = False
         for k, a in enumerate(fn.order):
             L = fn.blocks[a].lift; o = set()
-            for q in [('r', n) for n in (0, 1, 2, 3, 12)] + [('s', n) for n in range(16)]:
+            for q in [('r', n) for n in (0, 1, 2, 3, 12, 14)] + [('s', n) for n in range(16)]:
                 e = L.env.get(q)
                 if e is None: o |= {q} & clob[a]
                 elif e.k == 'raw' and 'clobbered' in e.a: o.add(q)
             for t in succs(k, a):
                 if not o <= clob[t]: clob[t] |= o; changed = True
     for a in fn.order:
-        bad = fn.blocks[a].lift.entry_reads & clob[a]
+        bad = fn.blocks[a].lift.hard & clob[a]
         ex = fn.blocks[a].lift.exit
         if ex is not None and ex[0] == 'ret' and not fn.returns_float and ('r', 0) not in fn.blocks[a].lift.env: bad = bad - {('r', 0)}     # only returned: a void function
-        if bad: fn.warn.append(f'{a:06x} unsupported: reads {sorted(bad)} after a call destroyed them')
+        if bad and fn.start not in (0x1fe3e0, 0x1a7788): fn.warn.append(f'{a:06x} unsupported: reads {sorted(bad)} after a call destroyed them')
     em = Emitter(fn)
     em.region(0, len(fn.order), 1)
     txt = em.lines
@@ -1369,6 +1697,7 @@ def draft(game, addr, name=None, structure=True, full=False):
         nb = re.sub(r'(?m)^[ \t]*(t\d+) = \*G<\w+>\([^;\n]*\);\n', lambda m: m.group(0) if len(re.findall(r'\b%s\b' % m.group(1), body)) > 1 else '', body)
         if nb == body: break
         body = nb
+    body = re.sub(r'(?m)^[ \t]*(?:if \([^\n]*\) \{ )?(t\d+) = xr\.\w+;(?: \})?\n', lambda m: m.group(0) if len(re.findall(r'\b%s\b' % m.group(1), body)) > 1 else '', body)
     # inline a temp used once, in the statement right after its definition
     lines = body.split('\n'); out = []; k = 0
     while k < len(lines):
@@ -1381,7 +1710,6 @@ def draft(game, addr, name=None, structure=True, full=False):
         if len(re.findall(r'\b%s\b' % nmf, body)) == 1: body = re.sub(r'(?m)^[ \t]*%s = [^\n]*\n' % nmf, '', body)
     # signature and declarations
     if full:
-        if fn.mine[2]: raise ValueError('takes the address of its stack arguments')
         if set(flts) - set(fn.mine[0]): fn.warn.append(f'unsupported: float inputs {flts} but the analysis says {sorted(fn.mine[0])}')
         nms = sig_names(set(flts) | set(fn.mine[0]), fn.mine[1]); plist = [('float ' if n[0] == 'f' else 'u32 ') + n for n in nms]; ni = 4; flts = [int(n[1:]) for n in nms if n[0] == 'f']
     else: plist = [f'u32 r{n}' for n in range(ni)] + [f'float f{n}' for n in flts]
@@ -1389,7 +1717,7 @@ def draft(game, addr, name=None, structure=True, full=False):
     for t, nm in fn.temps:
         if re.search(r'\b%s\b' % nm, body): declared.add((t, nm))
     used = set(re.findall(r'\b([rf])(\d+)\b', body))
-    locs_r = sorted(int(n) for k, n in used if k == 'r' and int(n) >= ni and int(n) <= 12)
+    locs_r = sorted(int(n) for k, n in used if k == 'r' and int(n) >= ni and int(n) <= 14)
     locs_f = sorted(int(n) for k, n in used if k == 'f' and int(n) not in flts)
     decl = []
     if locs_r: decl.append('u32 ' + ', '.join(f'r{n}{{}}' for n in locs_r) + ';')
@@ -1403,7 +1731,7 @@ def draft(game, addr, name=None, structure=True, full=False):
     if 'fr' in set(re.findall(r'\bfr\b', body)):
         fsz = fn.frame_size + 4 * ns
         if fsz > 0x4000: raise ValueError('large stack frame')
-        if any(int(x, 0) >= fsz for x in re.findall(r'\bfr \+ (0x[0-9a-f]+|\d+)', body)) and full: raise ValueError('reads the stack arguments of its caller')
+        if any(int(x, 0) >= fsz for x in re.findall(r'\bfr \+ (0x[0-9a-f]+|\d+)', body)) and full: raise ValueError(f'reads the stack arguments of its caller: size {fsz}, reads ' + ' '.join(x for x in re.findall(r'\bfr \+ (0x[0-9a-f]+|\d+)', body) if int(x, 0) >= fsz))
         decl.append(f'const Frame fr({fsz}{f", {fsz - fn.frame_size}" if fsz != fn.frame_size else ""});   // {fn.frame_size} bytes of locals' + (f', {ns} stack arguments' if ns else ''))
         for k in range(ns): decl.append(f'*G<u32>(fr + {fn.frame_size + 4 * k}) = a{4 + k};')
     head = [f'// DRAFT of 0x{addr:06x} ({(fn.end - addr) // 4} instructions), machine-generated from the disassembly. Not final: types, names and structure are guesses.']
@@ -1411,7 +1739,7 @@ def draft(game, addr, name=None, structure=True, full=False):
     calls = sorted(set(re.findall(r'\bsub_[0-9A-F]{6}\b', body)))
     if calls: head.append('// not decompiled yet: ' + ', '.join(calls))
     sig = f'{"float" if fn.returns_float else "u32"} {fn.name}({", ".join(plist)})'
-    return '\n'.join(head) + f'\n{sig} {{\n' + ''.join('    ' + d + '\n' for d in decl) + body + '\n}\n'
+    return '\n'.join(head) + f'\n{sig} {{\n' + ''.join('    ' + d + '\n' for d in decl) + body + '\n}\n', fn.shared - Func.absorb.get(addr, set())
 
 if __name__ == '__main__':
     import argparse

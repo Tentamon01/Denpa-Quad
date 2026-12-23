@@ -2,7 +2,10 @@
 """Integration test of the generated functions: all active at once, no shadow check (hidden register conventions between translated callers and C++ callees only show here).
 python tools/integrate.py [seconds] [min vblanks]   finds the functions that break the run one after the other (shortest failing prefix of the list) and prints them."""
 import re, subprocess, sys, glob, os
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import limit; limit.apply()
 os.chdir(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+newest = max(glob.glob('decomp/src/**/*.*', recursive=True) + glob.glob('runtime/*.*'), key=os.path.getmtime)
+if not os.path.exists('build/denpa1.exe') or os.path.getmtime('build/denpa1.exe') < os.path.getmtime(newest): sys.exit(f'build/denpa1.exe is older than {newest}: build first (a failed build leaves the old program)')
 limit = sys.argv[1] if len(sys.argv) > 1 else '6'; need = int(sys.argv[2]) if len(sys.argv) > 2 else 60
 names = [n for f in sorted(glob.glob('decomp/src/game1/auto_*.cpp')) for n in re.findall(r'GFUNC\(0x[0-9a-f]+, \w+, (sub_[0-9A-F]+)', open(f, encoding='utf-8').read())]
 def ok(sel):

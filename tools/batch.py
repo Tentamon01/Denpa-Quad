@@ -4,6 +4,7 @@
 pick the smallest undecompiled functions the title run executes -> tools/autogen.py -> build decomp + recomp -> shadow-run them in the title run ->
 keep only the functions with 0 mismatches over >= 1 call (regenerate the file with exactly those) -> rebuild. Report in build/batch_<NNN>.txt."""
 import sys, os, re, subprocess, glob
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import limit; limit.apply()
 nnn = sys.argv[1]; redo = sys.argv[2] == 'redo'; count = 0 if redo else int(sys.argv[2]); skip = ''
 if '--skip' in sys.argv: skip = sys.argv[sys.argv.index('--skip') + 1]
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); os.chdir(root)

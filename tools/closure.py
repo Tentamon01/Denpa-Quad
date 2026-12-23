@@ -1,5 +1,6 @@
 """Undecompiled call closure of functions: python tools/closure.py <hex addr> ...  (uses build/g1ins.pkl, decomp/src/game1)"""
-import pickle,bisect,re,glob,sys
+import pickle,bisect,re,glob,sys,os
+sys.path.insert(0,'tools'); import limit; limit.apply()
 ins=pickle.load(open('build/g1ins.pkl','rb')); addr=[a for a,_,_ in ins]
 starts=sorted({int(o[1:],16) for a,m,o in ins if (m=='bl' or (len(m)==4 and m.startswith('bl'))) and o.startswith('#')}); S=set(starts)
 dec=set()
