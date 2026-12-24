@@ -526,6 +526,29 @@ def _all_inputs(game):
     for t, (rows, _, _) in info.items():
         for r in rows.values():
             if r[2] in info: users[r[2]].add(t)
+    # A call through a pointer may read floats that this function was given and never touched. Which ones: s0-s3 for a function that ends in such a jump, s0 and s1 for one that is itself
+    # reached through a pointer, and otherwise those that some caller sets up right before calling it (or was given itself)
+    stored = set(struct.unpack(f'<{len(code) // 4}I', code[:len(code) // 4 * 4])); forward = {}; callees = collections.defaultdict(set); F4 = frozenset(range(4))
+    for t, (rows, _, _) in info.items():
+        forward.setdefault(t, set()); forward[t] |= {0, 1} if t in stored else {0}
+        if any(r[2] == -1 and not r[3] and r[4] != [a + 4] for a, r in rows.items()): forward[t] |= {0, 1, 2, 3}
+        kept = {t: F4}; ws = [t]                                                                   # which of s0-s3 can still hold what the function was given, before each instruction
+        while ws:
+            a = ws.pop(); r = rows.get(a)
+            if r is None: continue
+            o = kept[a] - r[1] if r[2] is None else kept[a] if r[5] else kept[a] - clobn(r[2])
+            for x in r[4]:
+                if x in rows and not o <= kept.get(x, frozenset()) or x in rows and x not in kept: kept[x] = kept.get(x, frozenset()) | o; ws.append(x)
+        for a, r in rows.items():
+            if r[2] in info:
+                callees[t].add((r[2], kept.get(a, frozenset()))); q = a - 4
+                while q in rows and rows[q][2] is None and q + 4 in rows[q][4]: forward.setdefault(r[2], set()).update(x for x in rows[q][1] if x < 4); q -= 4
+    todo = list(forward)
+    while todo:
+        t = todo.pop()
+        for c, k in callees[t]:
+            if not forward[t] & k <= forward[c]: forward[c] |= forward[t] & k; todo.append(c)
+    forward = {t: frozenset(v) for t, v in forward.items()}
     work = list(info); inq = set(work)
     while work:
         t = work.pop(); inq.discard(t); rows = info[t][0]; lin = {a: frozenset() for a in rows}; ch = True; order = sorted(rows, reverse=True)
@@ -534,7 +557,7 @@ def _all_inputs(game):
             for a in order:
                 rd, wr, call, tail, suc, c = rows[a]; o = frozenset().union(*[lin.get(x, frozenset()) for x in suc]) if suc else frozenset()
                 if call is not None:
-                    inn = live.get(call, frozenset({100, 101, 102, 103})) | (o if tail or c else o - clobn(call))
+                    inn = live.get(call, frozenset({100, 101, 102, 103}) | (forward[t] if call == -1 else frozenset())) | (o if tail or c else o - clobn(call))
                 else: inn = rd | (o - wr)
                 if inn != lin[a]: lin[a] = inn; ch = True
         ns = max([nstk[t]] + [nstk[r[2]] for r in rows.values() if r[3] and r[2] in nstk])
